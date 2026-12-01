@@ -734,41 +734,29 @@ impl TsStage for DdciStage {
         {
             return;
         }
-        let (devices, has_rewrite) = {
-            let guard = self.hub.lock_stage();
-            if guard.ddci.devices.contains_key(&usize::from(self.aid)) {
-                return;
-            }
-            let mut devices = Vec::new();
-            let mut has_rewrite = false;
-            for (&id, d) in &guard.ddci.devices {
-                if !d.enabled {
-                    continue;
-                }
-                devices.push(id);
-                if !has_rewrite && d.mapping.values().any(|m| m.ad == self.aid && m.rewrite) {
-                    has_rewrite = true;
-                }
-            }
-            (devices, has_rewrite)
-        };
-        if devices.is_empty() || !has_rewrite {
-            return;
-        }
-        // Grow `buf` up to `ad->lbuf` (`ddci.cpp:1105`) only when an enabled device maps `self.aid`.
         let rlen = buf.len();
-        let mut data = std::mem::take(buf);
-        data.resize(capacity.max(rlen), 0);
+        let max_len = capacity.max(rlen);
         let mut ts = TsBuffer {
             id: self.aid,
-            buf: data,
+            buf: std::mem::take(buf),
             rlen,
         };
-        for dev in devices {
-            let (payload, writer) = {
-                let mut guard = self.hub.lock_stage();
-                let state = &mut *guard;
-                state.ddci.now_ms = state.origin.elapsed().as_millis() as u64;
+        let mut pending: Vec<(usize, Vec<u8>, CiWriterHandle)> = Vec::new();
+        {
+            let mut guard = self.hub.lock_stage();
+            let state = &mut *guard;
+            if state.ddci.devices.contains_key(&usize::from(self.aid)) {
+                *buf = ts.buf;
+                return;
+            }
+            let devs: Vec<usize> = state
+                .ddci
+                .devices
+                .iter()
+                .filter_map(|(&id, d)| d.enabled.then_some(id))
+                .collect();
+            state.ddci.now_ms = state.origin.elapsed().as_millis() as u64;
+            for dev in devs {
                 let Some(mut prepared) =
                     state
                         .ddci
@@ -778,15 +766,17 @@ impl TsStage for DdciStage {
                 };
                 let payload = prepared.take_data();
                 let writer = state.writers.get(&dev).cloned();
-                state.ddci.finish_ts_write(dev, &mut ts, prepared);
-                if payload.is_empty() {
-                    continue;
+                state
+                    .ddci
+                    .finish_ts_write_capped(dev, &mut ts, prepared, max_len);
+                if !payload.is_empty()
+                    && let Some(writer) = writer
+                {
+                    pending.push((dev, payload, writer));
                 }
-                let Some(writer) = writer else {
-                    continue;
-                };
-                (payload, writer)
-            };
+            }
+        }
+        for (dev, payload, writer) in pending {
             writer.enqueue(dev, payload);
         }
         if ts.rlen > rlen {

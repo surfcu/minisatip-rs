@@ -35,3 +35,16 @@ lto = true
 codegen-units = 1
 panic = "abort"
 strip = true
+
+# Optimize hot TS/DDCI/descrambler/network packet loops for speed while keeping binary < 3 MB.
+[profile.release.package.ms-ts]
+opt-level = 2
+
+[profile.release.package.ms-tuner]
+opt-level = 2
+
+[profile.release.package.ms-ca-drivers]
+opt-level = 2
+
+[profile.release.package.ms-net]
+opt-level = 2

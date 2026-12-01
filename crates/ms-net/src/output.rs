@@ -72,6 +72,7 @@ enum Transport {
     Udp {
         rtp: UdpSocket,
         rtcp: UdpSocket,
+        remote: Option<SocketAddr>,
     },
     Tcp {
         sink: Sink,
@@ -196,7 +197,7 @@ impl StreamOutput {
     /// C++ marks RTP with priority 7 and RTCP with 6, and only sets the send
     /// buffer when `opts.output_buffer > 0`. Failures are log-only upstream.
     pub fn apply_udp_socket_options(&mut self, send_buffer: i32) {
-        let Transport::Udp { rtp, rtcp } = &self.transport else {
+        let Transport::Udp { rtp, rtcp, .. } = &self.transport else {
             return;
         };
         for (socket, priority) in [(rtp, 7), (rtcp, 6)] {
@@ -208,7 +209,7 @@ impl StreamOutput {
     /// RTP and RTCP descriptors, for socket-option diagnostics and tests.
     pub fn udp_sockets(&self) -> Option<(&UdpSocket, &UdpSocket)> {
         match &self.transport {
-            Transport::Udp { rtp, rtcp } => Some((rtp, rtcp)),
+            Transport::Udp { rtp, rtcp, .. } => Some((rtp, rtcp)),
             _ => None,
         }
     }
@@ -220,8 +221,9 @@ impl StreamOutput {
         config: OutputConfig,
         now_ms: i64,
     ) -> Self {
+        let remote = rtp.peer_addr().ok();
         Self::new(
-            Transport::Udp { rtp, rtcp },
+            Transport::Udp { rtp, rtcp, remote },
             StreamType::RtspUdp,
             Framing::RtpUdp,
             config,
@@ -314,7 +316,7 @@ impl StreamOutput {
     /// Remote destination, as `get_stream_rhost`/`get_stream_rport` report it.
     pub fn remote_addr(&self) -> Option<SocketAddr> {
         match &self.transport {
-            Transport::Udp { rtp, .. } => rtp.peer_addr().ok(),
+            Transport::Udp { rtp, remote, .. } => (*remote).or_else(|| rtp.peer_addr().ok()),
             Transport::Tcp { remote, .. } => *remote,
             #[cfg(feature = "srt")]
             Transport::Srt { remote, .. } => *remote,
@@ -337,7 +339,7 @@ impl StreamOutput {
     /// The C++ `rsock_id`/`rtcp_sock` socket-table indices have no Rust
     /// counterpart and print -1.
     pub fn log_closing_sockets(&self) {
-        if let Transport::Udp { rtp, rtcp } = &self.transport {
+        if let Transport::Udp { rtp, rtcp, .. } = &self.transport {
             ms_log::log!("Closing RTP sock {} handle {}", -1, rtp.as_raw_fd());
             ms_log::log!("Closing RTCP sock {} handle {}", -1, rtcp.as_raw_fd());
         }
@@ -399,12 +401,7 @@ impl StreamOutput {
 
     /// Current counters.
     pub fn stats(&self) -> OutputStats {
-        let remote = match &self.transport {
-            Transport::Udp { rtp, .. } => rtp.peer_addr().ok(),
-            Transport::Tcp { remote, .. } => *remote,
-            #[cfg(feature = "srt")]
-            Transport::Srt { remote, .. } => *remote,
-        };
+        let remote = self.remote_addr();
         OutputStats {
             stream_type: self.stream_type,
             seq: self.rtp.seq,
@@ -433,7 +430,8 @@ impl StreamOutput {
             return Err(io::Error::from(io::ErrorKind::Unsupported));
         }
         prepare_rtp_socket(&rtp)?;
-        self.transport = Transport::Udp { rtp, rtcp };
+        let remote = rtp.peer_addr().ok();
+        self.transport = Transport::Udp { rtp, rtcp, remote };
         self.apply_udp_socket_options(send_buffer);
         Ok(())
     }
@@ -459,7 +457,9 @@ impl StreamOutput {
             mono_us,
             self.stream_id,
         );
-        if let Some(last) = batches.last() {
+        if ms_log::enabled(ms_log::LOG_DMX)
+            && let Some(last) = batches.last()
+        {
             // stream.cpp:1144 (`LOGM` under `#define DEFAULT_LOG LOG_DMX`).
             let pos = last.segments.len();
             let rtp_header = last
@@ -504,35 +504,101 @@ impl StreamOutput {
     pub fn flush_stream(&mut self, batch: &Batch, buf: &[u8], ctime_ms: i64) -> io::Result<i32> {
         let rv = match &mut self.transport {
             Transport::Udp { rtp, .. } => {
-                let mut sent = 0i32;
-                let mut timed_out = false;
-                for datagram in batch.datagrams(buf) {
-                    // One sendmmsg per batch in C++ (socketworks.cpp:1280): after a
-                    // send timeout the rest of the batch is dropped, not retried.
-                    if timed_out {
-                        self.udp_dropped += datagram.len() as u64;
-                        count_udp_drop(rtp, self.stream_id, datagram.len());
-                        continue;
-                    }
-                    match rtp.send(&datagram) {
-                        Ok(count) => sent += count as i32,
-                        Err(error) => {
-                            self.failed_writes = self.failed_writes.wrapping_add(1);
-                            if error.kind() == io::ErrorKind::WouldBlock {
-                                self.udp_dropped += datagram.len() as u64;
-                                count_udp_drop(rtp, self.stream_id, datagram.len());
-                                timed_out = true;
-                            } else if matches!(
-                                error.kind(),
-                                io::ErrorKind::ConnectionRefused | io::ErrorKind::BrokenPipe
-                            ) {
-                                // socketworks.cpp:1334-1343: close the RTP stream.
-                                self.forced_close = true;
+                #[cfg(target_os = "linux")]
+                {
+                    let mut slices: Vec<io::IoSlice<'_>> = Vec::with_capacity(batch.segments.len());
+                    let mut ranges: Vec<(usize, usize)> = Vec::new();
+                    let mut lens: Vec<usize> = Vec::new();
+                    for &segment in &batch.segments {
+                        match segment {
+                            Segment::Header { start, len } => {
+                                let idx = slices.len();
+                                if len > 0 {
+                                    slices
+                                        .push(io::IoSlice::new(&batch.headers[start..start + len]));
+                                    ranges.push((idx, 1));
+                                    lens.push(len);
+                                } else {
+                                    ranges.push((idx, 0));
+                                    lens.push(0);
+                                }
+                            }
+                            Segment::Data { start, len } => {
+                                if len == 0 {
+                                    continue;
+                                }
+                                let idx = slices.len();
+                                slices.push(io::IoSlice::new(&buf[start..start + len]));
+                                if let (Some((_, cnt)), Some(dlen)) =
+                                    (ranges.last_mut(), lens.last_mut())
+                                {
+                                    *cnt += 1;
+                                    *dlen += len;
+                                } else {
+                                    ranges.push((idx, 1));
+                                    lens.push(len);
+                                }
                             }
                         }
                     }
+                    // Filter out empty header-only slots (e.g. framing with 0-byte header).
+                    let mut compact_ranges = Vec::with_capacity(ranges.len());
+                    let mut compact_lens = Vec::with_capacity(lens.len());
+                    for (r, l) in ranges.into_iter().zip(lens) {
+                        if l > 0 && r.1 > 0 {
+                            compact_ranges.push(r);
+                            compact_lens.push(l);
+                        }
+                    }
+                    let (sent_msgs, sent_bytes, err) =
+                        crate::sys::sendmmsg_udp(rtp.as_raw_fd(), &slices, &compact_ranges);
+                    if let Some(error) = err {
+                        self.failed_writes = self.failed_writes.wrapping_add(1);
+                        if error.kind() == io::ErrorKind::WouldBlock {
+                            // One sendmmsg per batch in C++ (socketworks.cpp:1280): drop remainder.
+                            for &dlen in &compact_lens[sent_msgs..] {
+                                self.udp_dropped += dlen as u64;
+                                count_udp_drop(rtp, self.stream_id, dlen);
+                            }
+                        } else if matches!(
+                            error.kind(),
+                            io::ErrorKind::ConnectionRefused | io::ErrorKind::BrokenPipe
+                        ) {
+                            // socketworks.cpp:1334-1343: close the RTP stream.
+                            self.forced_close = true;
+                        }
+                    }
+                    sent_bytes as i32
                 }
-                sent
+                #[cfg(not(target_os = "linux"))]
+                {
+                    let mut sent = 0i32;
+                    let mut timed_out = false;
+                    for datagram in batch.datagrams(buf) {
+                        if timed_out {
+                            self.udp_dropped += datagram.len() as u64;
+                            count_udp_drop(rtp, self.stream_id, datagram.len());
+                            continue;
+                        }
+                        match rtp.send(&datagram) {
+                            Ok(count) => sent += count as i32,
+                            Err(error) => {
+                                self.failed_writes = self.failed_writes.wrapping_add(1);
+                                if error.kind() == io::ErrorKind::WouldBlock {
+                                    self.udp_dropped += datagram.len() as u64;
+                                    count_udp_drop(rtp, self.stream_id, datagram.len());
+                                    timed_out = true;
+                                } else if matches!(
+                                    error.kind(),
+                                    io::ErrorKind::ConnectionRefused | io::ErrorKind::BrokenPipe
+                                ) {
+                                    self.forced_close = true;
+                                }
+                            }
+                        }
+                    }
+                    sent
+                }
             }
             Transport::Tcp { sink, .. } => {
                 let chunks = batch.chunks(buf);
@@ -570,8 +636,8 @@ impl StreamOutput {
             }
         };
         self.report_queue_drops();
-        let (host, port) = self.remote_parts();
         if rv > 0 && !self.started {
+            let (host, port) = self.remote_parts();
             // stream.cpp:838.
             ms_log::log!(
                 "Start streaming for stream sid {}, len {} to handle {} => {}:{}",
@@ -582,17 +648,20 @@ impl StreamOutput {
                 port
             );
         }
-        // stream.cpp:845 (`DEBUGM`; `sock_id` is the socket-table index).
-        ms_log::debugm_hot!(
-            "flush_stream: sent {} bytes for sid {}, handle {}, sock_id {}, seq {} => {}:{}",
-            rv,
-            self.stream_id,
-            self.rtp_handle(),
-            -1,
-            self.rtp.seq,
-            host,
-            port
-        );
+        if ms_log::debug_enabled(DEFAULT_LOG) {
+            let (host, port) = self.remote_parts();
+            // stream.cpp:845 (`DEBUGM`; `sock_id` is the socket-table index).
+            ms_log::debugm_hot!(
+                "flush_stream: sent {} bytes for sid {}, handle {}, sock_id {}, seq {} => {}:{}",
+                rv,
+                self.stream_id,
+                self.rtp_handle(),
+                -1,
+                self.rtp.seq,
+                host,
+                port
+            );
+        }
         if rv > 0 {
             self.started = true;
             self.sp = self.sp.wrapping_add(1);

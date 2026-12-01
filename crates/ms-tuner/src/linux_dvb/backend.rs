@@ -844,30 +844,40 @@ impl<D: DvbDevice> Tuner for LinuxDvbTuner<D> {
         if self.mode.pes_filters() {
             self.read_sections();
         }
-        let mut taken = 0;
-        while taken + TS_PACKET_SIZE <= self.psi.len()
-            && buf.remaining_bytes() >= TS_PACKET_SIZE
-            && buf.push_packet(&self.psi[taken..taken + TS_PACKET_SIZE])
-        {
-            taken += TS_PACKET_SIZE;
-            appended += TS_PACKET_SIZE;
+        if !self.psi.is_empty() && buf.remaining_bytes() >= TS_PACKET_SIZE {
+            let taken = buf.push_data(&self.psi);
+            if taken > 0 {
+                self.psi.drain(..taken);
+                appended += taken;
+            }
         }
-        self.psi.drain(..taken);
-        loop {
-            while self.partial.len() >= TS_PACKET_SIZE && buf.remaining_bytes() >= TS_PACKET_SIZE {
-                let packet = &self.partial[..TS_PACKET_SIZE];
-                if !buf.push_packet(packet) {
-                    break;
-                }
-                self.partial.drain(..TS_PACKET_SIZE);
-                appended += TS_PACKET_SIZE;
+        if self.partial.len() >= TS_PACKET_SIZE && buf.remaining_bytes() >= TS_PACKET_SIZE {
+            let taken = buf.push_data(&self.partial);
+            if taken > 0 {
+                self.partial.drain(..taken);
+                appended += taken;
             }
-            if buf.remaining_bytes() < TS_PACKET_SIZE || self.partial.len() >= TS_PACKET_SIZE {
-                break;
-            }
+        }
+        while buf.remaining_bytes() >= TS_PACKET_SIZE && self.partial.len() < TS_PACKET_SIZE {
             match self.dev.read_stream(&mut self.read_buf) {
                 Ok(0) => break,
-                Ok(count) => self.partial.extend_from_slice(&self.read_buf[..count]),
+                Ok(count) => {
+                    if self.partial.is_empty() {
+                        let pushed = buf.push_data(&self.read_buf[..count]);
+                        appended += pushed;
+                        if pushed < count {
+                            self.partial
+                                .extend_from_slice(&self.read_buf[pushed..count]);
+                        }
+                    } else {
+                        self.partial.extend_from_slice(&self.read_buf[..count]);
+                        let pushed = buf.push_data(&self.partial);
+                        if pushed > 0 {
+                            self.partial.drain(..pushed);
+                            appended += pushed;
+                        }
+                    }
+                }
                 Err(error) if error.kind() == io::ErrorKind::WouldBlock => break,
                 Err(error) if error.kind() == io::ErrorKind::Interrupted => {}
                 Err(error) => return Err(TunerError::from(error)),

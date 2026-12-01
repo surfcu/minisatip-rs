@@ -212,7 +212,7 @@ Each milestone lists exit criteria. Tick only when all criteria hold.
 ### M9 — Parity hardening
 - [ ] All C++ tests ported and passing; full harness suite clean
 - [x] Soak test on the box: 7 days as tvheadend backend, no regressions (passed 2026-11-24 to 2026-12-01 on `main` `2c7ccbd`; see "Soak")
-- [x] Memory/CPU/binary size comparison vs C++ documented (2026-12-02, `docs/benchmarks-m9.md`: static `musl` stripped sizes 1.59–1.94 MiB default / 1.67–2.04 MiB `diag-log` across `x86_64`/`armv7`/`aarch64` vs 634 KiB dynamic C++; main-box 2× HD DDCI parity RSS 42.2 MiB vs 20.4 MiB C++ and CPU 16.09% vs 2.23% C++, with the enigma2 box flat at 11.1 MiB RSS; hot-path CPU optimization queued under M10)
+- [x] Memory/CPU/binary size comparison vs C++ documented (2026-12-02, `docs/benchmarks-m9.md`: static `musl` stripped sizes 1.59–1.94 MiB default / 1.67–2.04 MiB `diag-log` baseline, and 1.86–2.24 MiB with hot-crate `opt-level = 2`, vs 634 KiB dynamic C++; main-box 2× HD DDCI parity RSS 42.2–42.8 MiB vs 20.4 MiB C++ and CPU reduced from 16.09% to **4.23%** (`−73.7%` / `3.80×`) vs 2.23% C++ on `rs/dataplane-cpu-opt`, with the enigma2 box flat at 11.1 MiB RSS)
 - [x] Decrypt-error comparison vs C++ on the main box (`scripts/decerr.py`, `docs/logging-setup.md`, `docs/benchmarks-m9.md`): 0.000 steady-state `nonzero_share`, 0 scrambled packets after clear, and 0 CC errors across 1.34 M Rust ES packets vs 1.19 M C++ ES packets under matching 2× HD DDCI load
 - [x] `-k` (`emulate_pids_all`) and the enigma2 path: pids=all emulation (#45), demux
   modes 1-3 (#46), enigma2 detection, FBC and `DMX_SET_SOURCE` (#47), CI routing
@@ -261,6 +261,17 @@ Each milestone lists exit criteria. Tick only when all criteria hold.
   and retries `EAGAIN`/short writes via `poll(POLLOUT)` up to `200 ms` (so `ddbridge`'s real CI
   bus clock self-paces bursts without requiring a separate manually-calibrated MTD token-bucket
   shaper, which would still underrun below the FPGA bus clock or inflate null traffic above it)
+- [x] Data-plane CPU optimization (`rs/dataplane-cpu-opt`, `docs/benchmarks-m9.md`): eliminated
+  the 7 hot-path bottlenecks identified in the M9 hardware benchmark — slice-`memcpy` DDCI
+  `Fifo::push`/`pop_offset`, single-drain bulk `LinuxDvbTuner::read`, capped on-demand DDCI
+  output sizing + merged `DdciHub` lock, cached per-adapter DDCI PID maps + zero-alloc
+  `psi_due()`/`psi_scratch`, O(1) bitset `PidSet` + flat `[CcPid; 8192]` `ContinuityCounter`,
+  single-pass FTA/CI `DescramblerStage::count_and_mark_pids_null`, batched `sendmmsg(2)` UDP
+  output with cached remote `SocketAddr`, and per-package `opt-level = 2` on `ms-ts`, `ms-tuner`,
+  `ms-ca-drivers`, and `ms-net` (stripped static `musl` binaries `1.86–2.24 MiB`, `< 3 MB`).
+  Reduced live main-box 2× HD DDCI CPU from **16.09% → 4.23%** (`−73.7%` / `3.80×`; `AD`
+  `6.36% → 1.14%` & `4.79% → 1.08%`, `AD8` `3.20% → 0.37%` = `8.65×`) with `0` scrambled packets,
+  `0` CC errors, and 25/25 `ms-harness` parity
 - [x] Upstream #1565 (`fix-1565-ddci-sdt17`): reserve DDCI PID 17 for generated SDT and
   ignore transponder PID 0/17 mappings (avoiding the `dd_ad[0] = 17` reverse-table
   overwrite and CI-side PID 0 teardown traps)
@@ -447,10 +458,9 @@ Unvalidated rows must be called out in release notes.
 - Verified 2026-11-19 multi-model code review items (see M10 checklist: `V-01`–`V-14` Rust port
   fixes, `U-01`–`U-09` upstream C++ `DEV-xxx` / PR candidates, `LOW` hardening and
   `ms-harness`/`ms-fakecam` hygiene)
-- Data-plane CPU optimization (`docs/benchmarks-m9.md`, 16.09% Rust vs 2.23% C++ on 2× HD DDCI):
-  evaluate `opt-level = 2` / `3` for hot crates (`ms-ts`, `ms-ca-drivers`, `ms-net`) while keeping
-  binary `< 3 MB`, cache per-adapter DDCI `ad_dd`/`dd_ad` lookup tables instead of zeroing/moving
-  32 KiB per tuner batch, and fuse per-packet `DataPlane::process` passes
+- Data-plane CPU optimization (`docs/benchmarks-m9.md` — completed in `rs/dataplane-cpu-opt`:
+  reduced 2× HD DDCI CPU from 16.09% to 4.23% while keeping static `musl` binaries `< 3 MB`;
+  remaining ~2% gap vs C++ is kernel wakeup cadence on `main` 50 Hz / `CA_poll` 100 Hz / idle CI)
 - Prometheus metrics endpoint
 - Typed config file alongside CLI flags
 - JSON status API
@@ -466,7 +476,7 @@ Unvalidated rows must be called out in release notes.
     (`aebb474`, `DEV-304`, with `2c7ccbd` kept for rollback); the enigma2 box (armv7, `-E` and
     `diag-log`, no CAM on that box) runs `main` (`2c7ccbd`) with all M9 parity/review fixes below.
   - Logs from both boxes and tvheadend go to a central Loki/Grafana host.
-- **Last session (2026-12-01/02, post-soak audit, GPL 2.0 switch, `#36` Phase C, `#1558`, `DEV-303`–`DEV-305`, M9 benchmarks):** local branch stack through `docs/m9-benchmarks` (stacked on `main` `2c7ccbd`):
+- **Last session (2026-12-01/02, post-soak audit, GPL 2.0 switch, `#36` Phase C, `#1558`, `DEV-303`–`DEV-305`, M9 benchmarks, data-plane CPU opt):** local branch stack through `rs/dataplane-cpu-opt` (stacked on `main` `2c7ccbd`):
   - Audited and marked the M9 7-day standard-mix soak complete on `main` (`2c7ccbd`, 7.89 wall days
     across both boxes; 0 panics, 0 software restarts, 0 `minisatip-rs` error/warn lines, 0/72,386
     leaked idle PIDs/FDs, 0 `#63` CAM locks, 0/64,952 zero-EMM windows; see "Soak").
@@ -529,6 +539,17 @@ Unvalidated rows must be called out in release notes.
     packets after clear, 0 CC errors across 1.34 M Rust vs 1.19 M C++ ES packets) while
     identifying an actionable M10 data-plane CPU optimization target (`16.09%` vs `2.23%` CPU,
     `42.2 MiB` vs `20.4 MiB` RSS without `--ddci-capture`; `CI_wr_8` itself only `0.33–0.37%` CPU).
+  - Completed data-plane CPU optimization (`rs/dataplane-cpu-opt`, `docs/benchmarks-m9.md` §4):
+    slice-`memcpy` DDCI `Fifo`, bulk single-drain `LinuxDvbTuner::read`, capped on-demand DDCI
+    output sizing + single `DdciHub` lock, cached per-adapter DDCI PID maps + zero-alloc
+    `psi_due()`/`psi_scratch`, O(1) bitset `PidSet` + flat `[CcPid; 8192]` `ContinuityCounter`,
+    single-pass FTA/CI `DescramblerStage::count_and_mark_pids_null`, batched `sendmmsg(2)` UDP
+    output with cached remote `SocketAddr`, and per-package `opt-level = 2` on `ms-ts`,
+    `ms-tuner`, `ms-ca-drivers`, and `ms-net` (stripped static `musl` binaries `1.86–2.24 MiB`,
+    all `< 3 MB`). Hardware-verified on the main box (180 s Phase 4, matching C++-parity flags):
+    total CPU dropped **`16.09% → 4.23%`** (`−73.7%` / `3.80×`; `AD` `6.36% → 1.14%` &
+    `4.79% → 1.08%`, `AD8` `3.20% → 0.37%` = `8.65×`, `CI_wr_8` `0.28%`), `0` scrambled / `0` CC
+    errors across `1.14 M` ES packets (`0.000` steady `decerr`), and 25/25 `ms-harness` parity.
 - **Prior session (2026-11-23/24, pre-soak M10 batch):** merged to `main` (`2c7ccbd`) and deployed:
   - `V-01`–`V-14` Rust port fixes (mipsel `CA_RESET`/`CA_GET_SLOT_INFO` ioctls, SRT lock order,
     non-destructive PMT parse order, `-e`-disabled slot preservation, bounded `satipc` RTSP/TCP
@@ -680,17 +701,17 @@ Unvalidated rows must be called out in release notes.
   - M8: satipc against a real SAT>IP server. SAT>IP client adapters report `ad_type` 2
     (`ADAPTER_SATIP`, DEV-053), so the status page scales their SNR as C++ does.
   - M9: `test_utils.cpp` ported (9 of 12 tests, DEV-282); 7-day standard-mix soak passed
-    2026-11-24 to 2026-12-01 on `main` (`2c7ccbd`, see "Soak"); C++ vs Rust resource comparison
-    (Rust soak baseline recorded) and `scripts/decerr.py` bitrate-weighted decrypt-error comparison.
+    2026-11-24 to 2026-12-01 on `main` (`2c7ccbd`, see "Soak"); C++ vs Rust binary-size,
+    CPU/RSS, and `scripts/decerr.py` comparison documented in `docs/benchmarks-m9.md` (CPU
+    further cut from 16.09% to 4.23% in `rs/dataplane-cpu-opt`).
 - **Binary features (rs/binary-features):** `dvbcsa-icam` exposes iCAM CSA (the CW
   path already matched C++); CI checks it without linking. Netceiver is parked
   (§3): the binary is built without it, so `-n` is unknown as in C++.
 - **Next:**
-  - C++ vs Rust decrypt-error comparison weighted by bitrate (`scripts/decerr.py`) and resource
-    comparison (Rust soak metrics captured; C++ baseline pending).
+  - Decide on M10 `#1527` (`enigma-ddci`) and optionally deploy `rs/dataplane-cpu-opt`
+    (combining `aebb474` + `DEV-305` + hot-path CPU optimizations) across both boxes.
   - Second CI (adapter 9) once a CAM is in; test the enigma2 CI routing once a CAM
     is in that box.
-  - M10 follow-ups: `#1527` `enigma-ddci` decision and new `CaSink` policies.
 - **Blockers:** no SAT>IP server (M8 exit).
 - **CI+ (2026-10-24):** content control runs behind the `ci-plus` feature: a slot
   keeps CI+ when `{cert_dir}/root.pem` exists and `-C` was not given, and CI+ keys

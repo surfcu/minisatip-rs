@@ -931,6 +931,9 @@ impl Descrambler {
     /// Decrypts every scrambled packet of a tracked service (`pmt_decrypt_stream`).
     /// Packets are batched per service and flushed on a parity change and at the end.
     pub fn decrypt_stream(&mut self, buf: &mut [u8], now: i64) {
+        if self.services.is_empty() {
+            return;
+        }
         let len = buf.len() / DVB_FRAME * DVB_FRAME;
         let mut order = std::mem::take(&mut self.order);
         order.clear();
@@ -981,9 +984,21 @@ impl Descrambler {
         self.order = order;
     }
 
-    /// Handles packets still scrambled after decrypting (`mark_pids_null`).
-    pub fn mark_pids_null(&mut self, buf: &mut [u8], drop: DropEncrypted, pids_all: bool) {
+    /// Returns true when no software-CW services are registered (e.g. plain CI / FTA).
+    pub fn has_services(&self) -> bool {
+        !self.services.is_empty()
+    }
+
+    /// Single-pass `count_packets` + `mark_pids_null` when no software descrambling is active.
+    pub fn count_and_mark_pids_null(
+        &mut self,
+        buf: &mut [u8],
+        count_pids_all: bool,
+        drop: DropEncrypted,
+        mark_pids_all: bool,
+    ) {
         let len = buf.len() / DVB_FRAME * DVB_FRAME;
+        let debug_dmx = ms_log::debug_enabled(DEFAULT_LOG | ms_log::LOG_DMX);
         for (packet, b) in buf[..len]
             .as_chunks_mut::<DVB_FRAME>()
             .0
@@ -991,29 +1006,26 @@ impl Descrambler {
             .enumerate()
         {
             let pid = pid_of(b);
-            if pid == 0x1FFF || pids_all {
+            let entry = &mut self.pids[usize::from(pid)];
+            if !count_pids_all && b[1] & 0x80 == 0 && entry.tracked {
+                entry.packets += 1;
+            }
+            if pid == 0x1FFF || mark_pids_all {
                 continue;
             }
-            // Cumulative totals are counted for every pid, tracked or not.
             if b[3] & 0x80 == 0 {
-                self.pids[usize::from(pid)].clear_total += 1;
-            } else {
-                self.pids[usize::from(pid)].scrambled_total += 1;
-            }
-            if b[3] & 0x80 == 0 {
+                entry.clear_total += 1;
                 if pid > 0x001F {
                     self.clear_pkts += 1;
-                }
-                // The first clear packet resets the pid's errors (pmt.cpp:1366-1372).
-                let entry = &mut self.pids[usize::from(pid)];
-                if pid > 0x001F && entry.tracked && !entry.decrypted {
-                    entry.decrypted = true;
-                    entry.dec_err = 0;
+                    if entry.tracked && !entry.decrypted {
+                        entry.decrypted = true;
+                        entry.dec_err = 0;
+                    }
                 }
                 continue;
             }
-            // `opts.debug & (DEFAULT_LOG | LOG_DMX)`.
-            if ms_log::debug_enabled(DEFAULT_LOG | ms_log::LOG_DMX) {
+            entry.scrambled_total += 1;
+            if debug_dmx {
                 ms_log::log_unrecorded!(
                     "Marking PID {} packet {} pos {} as NULL",
                     pid,
@@ -1028,7 +1040,57 @@ impl Descrambler {
                 DropEncrypted::Send => {}
             }
             self.dec_err += 1;
+            if entry.tracked {
+                entry.dec_err += 1;
+            }
+        }
+    }
+
+    /// Handles packets still scrambled after decrypting (`mark_pids_null`).
+    pub fn mark_pids_null(&mut self, buf: &mut [u8], drop: DropEncrypted, pids_all: bool) {
+        let len = buf.len() / DVB_FRAME * DVB_FRAME;
+        let debug_dmx = ms_log::debug_enabled(DEFAULT_LOG | ms_log::LOG_DMX);
+        for (packet, b) in buf[..len]
+            .as_chunks_mut::<DVB_FRAME>()
+            .0
+            .iter_mut()
+            .enumerate()
+        {
+            let pid = pid_of(b);
+            if pid == 0x1FFF || pids_all {
+                continue;
+            }
             let entry = &mut self.pids[usize::from(pid)];
+            // Cumulative totals are counted for every pid, tracked or not.
+            if b[3] & 0x80 == 0 {
+                entry.clear_total += 1;
+                if pid > 0x001F {
+                    self.clear_pkts += 1;
+                    // The first clear packet resets the pid's errors (pmt.cpp:1366-1372).
+                    if entry.tracked && !entry.decrypted {
+                        entry.decrypted = true;
+                        entry.dec_err = 0;
+                    }
+                }
+                continue;
+            }
+            entry.scrambled_total += 1;
+            // `opts.debug & (DEFAULT_LOG | LOG_DMX)`.
+            if debug_dmx {
+                ms_log::log_unrecorded!(
+                    "Marking PID {} packet {} pos {} as NULL",
+                    pid,
+                    packet,
+                    packet * DVB_FRAME
+                );
+            }
+            match drop {
+                DropEncrypted::Drop if has_pcr(b) => mark_pcr_only(b),
+                DropEncrypted::Drop => mark_pid_null(b),
+                DropEncrypted::Stuff => mark_padding_header(b),
+                DropEncrypted::Send => {}
+            }
+            self.dec_err += 1;
             if entry.tracked {
                 entry.dec_err += 1;
             }

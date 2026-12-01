@@ -315,15 +315,25 @@ impl TsStage for DescramblerStage {
         while let Ok(command) = self.commands.try_recv() {
             self.handle(command, now);
         }
-        self.descrambler.count_packets(buf, self.pids_all);
         // Clear-text adapters pass through untouched, like `ad->ca_mask == 0`.
         if !self.ca_active {
+            self.descrambler.count_packets(buf, self.pids_all);
             return;
         }
-        self.descrambler.decrypt_stream(buf, now);
         let pids_all = self.config.drop_encrypted != DropEncrypted::Send
             && self.config.pids_all_no_dec
             && self.pids_all;
+        if !self.descrambler.has_services() {
+            self.descrambler.count_and_mark_pids_null(
+                buf,
+                self.pids_all,
+                self.config.drop_encrypted,
+                pids_all,
+            );
+            return;
+        }
+        self.descrambler.count_packets(buf, self.pids_all);
+        self.descrambler.decrypt_stream(buf, now);
         self.descrambler
             .mark_pids_null(buf, self.config.drop_encrypted, pids_all);
     }

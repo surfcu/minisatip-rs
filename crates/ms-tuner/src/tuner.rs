@@ -210,9 +210,70 @@ impl TuneParams {
 }
 
 /// Set of PIDs with the C++ `8192` sentinel meaning every PID.
-#[derive(Debug, Clone, Default, PartialEq, Eq)]
+#[derive(Clone, Default)]
 pub struct PidSet {
-    pids: BTreeSet<u16>,
+    all: bool,
+    len: usize,
+    bits: Option<Box<[u64; 128]>>,
+    extra: BTreeSet<u16>,
+}
+
+impl PartialEq for PidSet {
+    fn eq(&self, other: &Self) -> bool {
+        if self.all != other.all || self.len != other.len || self.extra != other.extra {
+            return false;
+        }
+        match (&self.bits, &other.bits) {
+            (None, None) => true,
+            (Some(a), Some(b)) => a == b,
+            (Some(a), None) | (None, Some(a)) => a.iter().all(|&w| w == 0),
+        }
+    }
+}
+
+impl Eq for PidSet {}
+
+impl fmt::Debug for PidSet {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("PidSet")
+            .field("pids", &self.iter().collect::<BTreeSet<u16>>())
+            .finish()
+    }
+}
+
+struct PidSetIter<'a> {
+    bits: Option<&'a [u64; 128]>,
+    word_idx: usize,
+    word: u64,
+    emit_all: bool,
+    extra: Option<std::collections::btree_set::Iter<'a, u16>>,
+}
+
+impl Iterator for PidSetIter<'_> {
+    type Item = u16;
+
+    fn next(&mut self) -> Option<u16> {
+        if let Some(bits) = self.bits {
+            while self.word == 0 {
+                if self.word_idx >= 128 {
+                    self.bits = None;
+                    break;
+                }
+                self.word = bits[self.word_idx];
+                self.word_idx += 1;
+            }
+            if self.word != 0 {
+                let tz = self.word.trailing_zeros() as usize;
+                self.word &= self.word - 1;
+                return Some(((self.word_idx - 1) * 64 + tz) as u16);
+            }
+        }
+        if self.emit_all {
+            self.emit_all = false;
+            return Some(PID_ALL);
+        }
+        self.extra.as_mut()?.next().copied()
+    }
 }
 
 impl PidSet {
@@ -223,66 +284,129 @@ impl PidSet {
 
     /// Creates a set containing only the "all PIDs" sentinel.
     pub fn all() -> Self {
-        let mut set = Self::new();
-        set.insert(PID_ALL);
-        set
+        Self {
+            all: true,
+            len: 1,
+            bits: None,
+            extra: BTreeSet::new(),
+        }
     }
 
     /// Creates a set from an iterator of PIDs.
     pub fn from_pids<I: IntoIterator<Item = u16>>(pids: I) -> Self {
-        Self {
-            pids: pids.into_iter().collect(),
-        }
+        let mut set = Self::new();
+        set.extend(pids);
+        set
     }
 
     /// Adds a PID; `PID_ALL` switches the set to "all".
     pub fn insert(&mut self, pid: u16) {
-        self.pids.insert(pid);
+        if pid < PID_ALL {
+            let bits = self.bits.get_or_insert_with(|| Box::new([0u64; 128]));
+            let word = &mut bits[usize::from(pid) >> 6];
+            let mask = 1u64 << (pid & 63);
+            if *word & mask == 0 {
+                *word |= mask;
+                self.len += 1;
+            }
+        } else if pid == PID_ALL {
+            if !self.all {
+                self.all = true;
+                self.len += 1;
+            }
+        } else if self.extra.insert(pid) {
+            self.len += 1;
+        }
     }
 
     /// Adds every PID from an iterator.
     pub fn extend<I: IntoIterator<Item = u16>>(&mut self, pids: I) {
-        self.pids.extend(pids);
+        for pid in pids {
+            self.insert(pid);
+        }
     }
 
     /// Removes a PID.
     pub fn remove(&mut self, pid: u16) {
-        self.pids.remove(&pid);
+        if pid < PID_ALL {
+            if let Some(bits) = self.bits.as_mut() {
+                let word = &mut bits[usize::from(pid) >> 6];
+                let mask = 1u64 << (pid & 63);
+                if *word & mask != 0 {
+                    *word &= !mask;
+                    self.len -= 1;
+                }
+            }
+        } else if pid == PID_ALL {
+            if self.all {
+                self.all = false;
+                self.len -= 1;
+            }
+        } else if self.extra.remove(&pid) {
+            self.len -= 1;
+        }
     }
 
     /// Removes all entries.
     pub fn clear(&mut self) {
-        self.pids.clear();
+        self.all = false;
+        self.len = 0;
+        if let Some(bits) = self.bits.as_mut() {
+            bits.fill(0);
+        }
+        self.extra.clear();
     }
 
     /// Whether `pid` is selected, or whether the set is in "all" mode.
+    #[inline]
     pub fn contains(&self, pid: u16) -> bool {
-        self.pids.contains(&pid) || self.pids.contains(&PID_ALL)
+        if self.all {
+            return true;
+        }
+        self.contains_exact(pid)
     }
 
     /// Exact membership, without the `PID_ALL` sentinel widening the answer.
+    #[inline]
     pub fn contains_exact(&self, pid: u16) -> bool {
-        self.pids.contains(&pid)
+        if pid < PID_ALL {
+            self.bits
+                .as_deref()
+                .is_some_and(|b| (b[usize::from(pid) >> 6] >> (pid & 63)) & 1 != 0)
+        } else if pid == PID_ALL {
+            self.all
+        } else {
+            self.extra.contains(&pid)
+        }
     }
 
     /// Whether the set contains the `PID_ALL` sentinel.
+    #[inline]
     pub fn is_all(&self) -> bool {
-        self.pids.contains(&PID_ALL)
+        self.all
     }
 
     /// Number of stored entries, including the sentinel.
+    #[inline]
     pub fn len(&self) -> usize {
-        self.pids.len()
+        self.len
     }
 
     /// Whether no PID is stored.
+    #[inline]
     pub fn is_empty(&self) -> bool {
-        self.pids.is_empty()
+        self.len == 0
     }
 
     /// Iterates over the stored entries.
     pub fn iter(&self) -> impl Iterator<Item = u16> + '_ {
-        self.pids.iter().copied()
+        PidSetIter {
+            bits: self.bits.as_deref(),
+            word_idx: 0,
+            word: 0,
+            emit_all: self.all,
+            extra: (!self.extra.is_empty()).then(|| self.extra.iter()),
+        }
     }
 }
 
@@ -470,14 +594,12 @@ impl TsBuf {
     /// Appends the whole TS packets of `data` that fit; returns bytes appended.
     /// Backends use this to fill the buffer from their media source.
     pub fn push_data(&mut self, data: &[u8]) -> usize {
-        let mut appended = 0;
-        for packet in data.as_chunks::<TS_PACKET_SIZE>().0 {
-            if !self.push_packet(packet) {
-                break;
-            }
-            appended += TS_PACKET_SIZE;
+        let whole = (data.len() / TS_PACKET_SIZE) * TS_PACKET_SIZE;
+        let fit = whole.min(self.remaining_bytes());
+        if fit > 0 {
+            self.data.extend_from_slice(&data[..fit]);
         }
-        appended
+        fit
     }
 
     /// Drops the first `bytes` (rounded down to a whole packet), like the C++

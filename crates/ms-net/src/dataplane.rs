@@ -227,15 +227,20 @@ pub fn post_tune_filter(
 /// the number of packets whose continuity counter was out of sequence. The
 /// missing-PID accounting of C++ is not reproduced because the tuner only
 /// delivers active PIDs (DEV-112).
-#[derive(Debug, Default, Clone, PartialEq, Eq)]
-pub struct ContinuityCounter {
-    last: BTreeMap<u16, i16>,
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
+struct CcPid {
     packets: u64,
     errors: u64,
-    /// Packets checked per active PID (`p->packets`).
-    pid_packets: BTreeMap<u16, u64>,
-    /// Continuity errors per active PID (`p->cc_err`).
-    pid_errors: BTreeMap<u16, u64>,
+    last_cc: i8,
+    tracked: bool,
+}
+
+#[derive(Debug, Default, Clone, PartialEq, Eq)]
+pub struct ContinuityCounter {
+    entries: Option<Box<[CcPid; 8192]>>,
+    active: Vec<u16>,
+    packets: u64,
+    errors: u64,
     /// Adapter index printed by the continuity-error log (`ad->id`).
     adapter_id: i32,
 }
@@ -264,16 +269,19 @@ impl ContinuityCounter {
 
     /// `get_adapter_ccerrs`: sum of `cc_err` for the two busiest PIDs.
     pub fn adapter_ccerr(&self) -> u64 {
-        let mut pids: Vec<(u16, u64)> = self
-            .pid_packets
+        let Some(entries) = self.entries.as_deref() else {
+            return 0;
+        };
+        let mut pids: Vec<(u16, u64, u64)> = self
+            .active
             .iter()
-            .map(|(pid, packets)| (*pid, *packets))
+            .map(|&pid| {
+                let e = &entries[usize::from(pid)];
+                (pid, e.packets, e.errors)
+            })
             .collect();
         pids.sort_by(|a, b| b.1.cmp(&a.1).then(a.0.cmp(&b.0)));
-        pids.iter()
-            .take(2)
-            .map(|(pid, _)| self.pid_errors.get(pid).copied().unwrap_or(0))
-            .sum()
+        pids.iter().take(2).map(|&(_, _, errs)| errs).sum()
     }
 
     /// Checks one 188-byte packet; `true` when its counter was out of sequence.
@@ -291,6 +299,7 @@ impl ContinuityCounter {
         }
     }
 
+    #[inline]
     fn check_packet_inner(&mut self, packet: &[u8], position: i64) -> Option<u16> {
         if packet.len() < DVB_FRAME || packet[1] & 0x80 != 0 {
             return None;
@@ -300,21 +309,30 @@ impl ContinuityCounter {
             return None;
         }
         self.packets += 1;
-        *self.pid_packets.entry(pid).or_insert(0) += 1;
+        let entries = self
+            .entries
+            .get_or_insert_with(|| Box::new([CcPid::default(); 8192]));
+        let slot = &mut entries[usize::from(pid)];
+        if !slot.tracked {
+            slot.tracked = true;
+            slot.last_cc = -1;
+            self.active.push(pid);
+        }
+        slot.packets += 1;
         if packet[3] & 0x10 == 0 {
             return None;
         }
-        let cc = i16::from(packet[3] & 0x0f);
-        let cc_before = self.last.get(&pid).copied().unwrap_or(-1);
-        let expected = if !(0..=15).contains(&cc_before) {
+        let cc = (packet[3] & 0x0f) as i8;
+        let cc_before = slot.last_cc;
+        let expected = if cc_before < 0 {
             cc
         } else {
-            (cc_before + 1) % 16
+            (cc_before + 1) & 0x0f
         };
         let error = expected != cc;
         if error {
             self.errors += 1;
-            *self.pid_errors.entry(pid).or_insert(0) += 1;
+            slot.errors += 1;
             // stream.cpp:937 (`LOG`, general module).
             ms_log::log!(
                 "PID Continuity error (adapter {}, pos {}): pid: {:03}, Expected CC: {:X}, Actual CC: {:X}, CC Before {:X} {}",
@@ -331,7 +349,7 @@ impl ContinuityCounter {
                 }
             );
         }
-        self.last.insert(pid, cc);
+        slot.last_cc = cc;
         error.then_some(pid)
     }
 
@@ -345,10 +363,11 @@ impl ContinuityCounter {
     /// [`Self::check_buffer`] for a slice that starts `offset` bytes into the
     /// adapter buffer, so `pos` and `_dump_packets` keep the C++ offsets.
     fn check_buffer_from(&mut self, data: &[u8], pids: &PidSet, offset: usize) {
-        if pids.contains(PID_ALL) {
+        if pids.is_all() {
             return;
         }
-        let mut cc_errors: BTreeMap<u16, u64> = BTreeMap::new();
+        let debug_dmx = ms_log::debug_enabled(ms_log::LOG_DMX);
+        let mut cc_errors: Option<BTreeMap<u16, u64>> = None;
         for (index, packet) in data.as_chunks::<DVB_FRAME>().0.iter().enumerate() {
             // stream.cpp:912: `_dump_packets("check_cc -> ", b, 188, i)`.
             if packet[1] & 0x80 != 0 {
@@ -358,37 +377,51 @@ impl ContinuityCounter {
             if pid == PID_NULL {
                 continue;
             }
-            if ms_log::debug_enabled(ms_log::LOG_DMX) {
+            if debug_dmx {
                 ms_log::dump_packets("check_cc -> ", packet, (offset + index * DVB_FRAME) as i64);
             }
             if pids.contains(pid)
                 && let Some(err_pid) = self
                     .check_packet_inner(packet, ((offset + index * DVB_FRAME) / DVB_FRAME) as i64)
             {
-                *cc_errors.entry(err_pid).or_default() += 1;
+                *cc_errors
+                    .get_or_insert_with(BTreeMap::new)
+                    .entry(err_pid)
+                    .or_default() += 1;
             }
         }
-        if !cc_errors.is_empty() {
-            let batch: Vec<(u16, u64)> = cc_errors.into_iter().collect();
+        if let Some(errs) = cc_errors {
+            let batch: Vec<(u16, u64)> = errs.into_iter().collect();
             ms_log::diag::count_cc_batch(i64::from(self.adapter_id), &batch);
         }
     }
 
     /// Drops state for PIDs no longer routed (`update_pids` resets a re-added PID).
     pub fn retain_pids(&mut self, pids: &PidSet) {
-        if pids.contains(PID_ALL) {
+        if pids.is_all() {
             return;
         }
-        self.last.retain(|pid, _| pids.contains(*pid));
-        self.pid_packets.retain(|pid, _| pids.contains(*pid));
-        self.pid_errors.retain(|pid, _| pids.contains(*pid));
+        let Some(entries) = self.entries.as_deref_mut() else {
+            return;
+        };
+        self.active.retain(|&pid| {
+            if pids.contains(pid) {
+                true
+            } else {
+                entries[usize::from(pid)] = CcPid::default();
+                false
+            }
+        });
     }
 
     /// Forgets every PID's counter.
     pub fn reset(&mut self) {
-        self.last.clear();
-        self.pid_packets.clear();
-        self.pid_errors.clear();
+        if let Some(entries) = self.entries.as_deref_mut() {
+            for &pid in &self.active {
+                entries[usize::from(pid)] = CcPid::default();
+            }
+        }
+        self.active.clear();
     }
 }
 
@@ -1168,7 +1201,7 @@ impl DataPlane {
             .latest_stats
             .lock()
             .unwrap_or_else(PoisonError::into_inner);
-        latest.clear();
+        latest.retain(|stream_id, _| self.outputs.contains_key(stream_id));
         for (&stream_id, subscriber) in &self.outputs {
             latest.insert(stream_id, subscriber.output.stats());
         }

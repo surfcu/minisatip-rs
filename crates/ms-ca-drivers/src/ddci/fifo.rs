@@ -35,24 +35,39 @@ impl Fifo {
 
     /// Appends, overwriting the oldest bytes when full (`fifo_push_force`).
     pub fn push(&mut self, src: &[u8]) -> usize {
-        let cap = self.data.len() as u64;
-        if cap == 0 {
+        let cap = self.data.len();
+        if cap == 0 || src.is_empty() {
             return 0;
         }
-        for &b in src {
-            self.data[(self.write_index % cap) as usize] = b;
-            self.write_index += 1;
+        let total = src.len();
+        // If src exceeds capacity, only the last `cap` bytes survive in the ring.
+        let (tail, start_idx) = if total > cap {
+            let skip = total - cap;
+            (&src[skip..], self.write_index.wrapping_add(skip as u64))
+        } else {
+            (src, self.write_index)
+        };
+        let off = (start_idx % cap as u64) as usize;
+        let first = tail.len().min(cap - off);
+        self.data[off..off + first].copy_from_slice(&tail[..first]);
+        if tail.len() > first {
+            self.data[..tail.len() - first].copy_from_slice(&tail[first..]);
         }
-        src.len()
+        self.write_index = self.write_index.wrapping_add(total as u64);
+        total
     }
 
     /// Copies up to `dst.len()` bytes from `read_index`, advancing it.
     pub fn pop_offset(&self, dst: &mut [u8], read_index: &mut u64, adapter: i64) -> usize {
-        let cap = self.data.len() as u64;
-        if *read_index + cap < self.write_index {
+        let cap = self.data.len();
+        if cap == 0 {
+            return 0;
+        }
+        let cap_u64 = cap as u64;
+        if *read_index + cap_u64 < self.write_index {
             // fifo.cpp:91-97
             if *read_index > 0 {
-                let lost = self.write_index - cap - *read_index;
+                let lost = self.write_index - cap_u64 - *read_index;
                 ms_log::log!(
                     "Lost {} bytes in fifo created at {}:{}",
                     lost,
@@ -61,12 +76,18 @@ impl Fifo {
                 );
                 ms_log::diag::count_fifo_overflow(adapter, lost);
             }
-            *read_index = self.write_index - cap;
+            *read_index = self.write_index - cap_u64;
         }
         let avail = self.write_index.saturating_sub(*read_index) as usize;
         let n = avail.min(dst.len());
-        for (i, d) in dst.iter_mut().take(n).enumerate() {
-            *d = self.data[((*read_index + i as u64) % cap) as usize];
+        if n == 0 {
+            return 0;
+        }
+        let off = (*read_index % cap_u64) as usize;
+        let first = n.min(cap - off);
+        dst[..first].copy_from_slice(&self.data[off..off + first]);
+        if n > first {
+            dst[first..n].copy_from_slice(&self.data[..n - first]);
         }
         *read_index += n as u64;
         n
@@ -91,5 +112,27 @@ mod tests {
             "Expected fifo_pop_offset to cap to write_index - offset (20 bytes)"
         );
         assert_eq!(offset, 50, "Expected offset to advance to write_index (50)");
+    }
+
+    #[test]
+    fn fifo_wraparound_and_overwrite_match_byte_ring() {
+        let mut fifo = Fifo::new(16);
+        let first: Vec<u8> = (0u8..12).collect();
+        assert_eq!(fifo.push(&first), 12);
+        let mut ri = 8;
+        let wrap: Vec<u8> = (12u8..22).collect();
+        assert_eq!(fifo.push(&wrap), 10);
+        let mut out = [0u8; 16];
+        assert_eq!(fifo.pop_offset(&mut out, &mut ri, 0), 14);
+        assert_eq!(&out[..14], &(8u8..22).collect::<Vec<_>>()[..]);
+        assert_eq!(ri, 22);
+
+        // Push larger than capacity keeps the final `cap` bytes aligned to write_index.
+        let big: Vec<u8> = (0u8..40).collect();
+        assert_eq!(fifo.push(&big), 40);
+        let mut out2 = [0u8; 16];
+        assert_eq!(fifo.pop_offset(&mut out2, &mut ri, 0), 16);
+        assert_eq!(&out2[..], &(24u8..40).collect::<Vec<_>>()[..]);
+        assert_eq!(ri, 62);
     }
 }

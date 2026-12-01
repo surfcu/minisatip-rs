@@ -186,6 +186,32 @@ fn wall_unix_secs() -> u64 {
         .map_or(0, |d| d.as_secs())
 }
 
+/// Cached per-adapter PID lookup tables on [`DdciDevice`] to avoid per-batch zeroing.
+#[derive(Clone, Debug)]
+struct AdapterMapCache {
+    ad_dd: Box<[u16; 8192]>,
+    dd_ad: Box<[u16; 8192]>,
+    ecm_pids: [u64; 128],
+    classes: Option<Box<[u8; 8192]>>,
+    last_pairs: Vec<(u16, u16)>,
+    last_ecms: Vec<u16>,
+    last_emms: Vec<u16>,
+}
+
+impl AdapterMapCache {
+    fn new() -> Self {
+        Self {
+            ad_dd: Box::new([0u16; 8192]),
+            dd_ad: Box::new([0u16; 8192]),
+            ecm_pids: [0u64; 128],
+            classes: None,
+            last_pairs: Vec::new(),
+            last_ecms: Vec::new(),
+            last_emms: Vec::new(),
+        }
+    }
+}
+
 /// One DDCI device (`ddci_device_t`).
 #[derive(Clone, Debug)]
 pub struct DdciDevice {
@@ -219,6 +245,7 @@ pub struct DdciDevice {
     tx_window_bytes: u64,
     tx_window_start_ms: u64,
     tx_last_ms: u64,
+    map_cache: BTreeMap<u16, AdapterMapCache>,
     pub fifo: Fifo,
 }
 
@@ -253,6 +280,7 @@ impl DdciDevice {
             tx_window_bytes: 0,
             tx_window_start_ms: 0,
             tx_last_ms: 0,
+            map_cache: BTreeMap::new(),
             fifo: Fifo::new(DDCI_BUFFER),
         }
     }
@@ -397,20 +425,11 @@ pub struct TsBuffer {
     pub rlen: usize,
 }
 
-struct PreparedDeviceMaps {
-    dev_id: i32,
-    ad_dd: [u16; 8192],
-    dd_ad: [u16; 8192],
-    ecm_pids: [u64; 128],
-    classes: Option<Vec<u8>>,
-}
-
 /// Contiguous TS+PSI write payload prepared under the DDCI lock (idle-edge null handled by writer).
 pub struct PreparedDdciWrite {
     pub dev_id: i32,
     data: Vec<u8>,
     runs: Vec<(usize, usize)>,
-    dd_ad: [u16; 8192],
 }
 
 impl PreparedDdciWrite {
@@ -432,10 +451,6 @@ impl PreparedDdciWrite {
 
     pub fn runs(&self) -> &[(usize, usize)] {
         &self.runs
-    }
-
-    pub fn dd_ad(&self) -> &[u16; 8192] {
-        &self.dd_ad
     }
 }
 
@@ -499,6 +514,7 @@ pub struct Ddci {
     pub table_trace: Option<TableTrace>,
     /// Multi-CAM selection policy (`--ca-balance`).
     pub balance_policy: CamBalancePolicy,
+    psi_scratch: Vec<u8>,
     sync_version: u64,
 }
 
@@ -506,6 +522,116 @@ impl Default for Ddci {
     fn default() -> Self {
         Self::new()
     }
+}
+
+fn push_from_fifo_to_adapter(
+    dev: usize,
+    dev_id: i32,
+    fifo: &Fifo,
+    ri: &mut u64,
+    ad: &mut TsBuffer,
+    mapping: &[u16; 8192],
+    max_len: usize,
+) {
+    if fifo.write_index == *ri {
+        return;
+    }
+    let mut i = 0usize;
+    let mut popped = 0usize;
+    let adapter_id = i64::try_from(dev).unwrap_or(i64::MAX);
+    let mut scratch = [0u8; DVB_FRAME];
+    while i + DVB_FRAME < max_len {
+        if i < ad.rlen && i + DVB_FRAME <= ad.buf.len() {
+            if pid_from_ts(&ad.buf[i..]) != 0x1FFF {
+                i += DVB_FRAME;
+                continue;
+            }
+            let n = fifo.pop_offset(&mut ad.buf[i..i + DVB_FRAME], ri, adapter_id);
+            if n == 0 {
+                break;
+            }
+            popped += n;
+            let pid = pid_from_ts(&ad.buf[i..]);
+            let dpid = mapping[usize::from(pid & 0x1FFF)];
+            if dpid == 0 {
+                ms_log::debugm_hot!(
+                    "Skipping pid {}, ddci_pid {} on adapter {} DDCI {}",
+                    pid,
+                    dpid,
+                    ad.id,
+                    dev_id
+                );
+                set_pid_ts(&mut ad.buf[i..], 0x1FFF);
+                continue;
+            }
+            set_pid_ts(&mut ad.buf[i..], dpid);
+            ms_log::debugm_hot!(
+                "DDCI {} pid {} -> AD {} pid {}, pos {}, len {}, left {} [ri {}]",
+                dev_id,
+                pid,
+                ad.id,
+                dpid,
+                i / DVB_FRAME,
+                n,
+                fifo.write_index.wrapping_sub(*ri),
+                *ri
+            );
+            ms_log::dump_packets!("DDCI -> AD", &ad.buf[i..i + DVB_FRAME], i as i64);
+            i += DVB_FRAME;
+        } else {
+            let n = fifo.pop_offset(&mut scratch, ri, adapter_id);
+            if n == 0 {
+                break;
+            }
+            if n < DVB_FRAME {
+                scratch[n..].fill(0);
+            }
+            popped += n;
+            let pid = pid_from_ts(&scratch);
+            let dpid = mapping[usize::from(pid & 0x1FFF)];
+            if dpid == 0 {
+                ms_log::debugm_hot!(
+                    "Skipping pid {}, ddci_pid {} on adapter {} DDCI {}",
+                    pid,
+                    dpid,
+                    ad.id,
+                    dev_id
+                );
+                continue;
+            }
+            set_pid_ts(&mut scratch, dpid);
+            if i + DVB_FRAME <= ad.buf.len() {
+                ad.buf[i..i + DVB_FRAME].copy_from_slice(&scratch);
+            } else {
+                if ad.buf.len() < i {
+                    ad.buf.resize(i, 0);
+                }
+                ad.buf.extend_from_slice(&scratch);
+            }
+            ad.rlen = i + DVB_FRAME;
+            ms_log::debugm_hot!(
+                "DDCI {} pid {} -> AD {} pid {}, pos {}, len {}, left {} [ri {}]",
+                dev_id,
+                pid,
+                ad.id,
+                dpid,
+                i / DVB_FRAME,
+                n,
+                fifo.write_index.wrapping_sub(*ri),
+                *ri
+            );
+            ms_log::dump_packets!("DDCI -> AD", &ad.buf[i..i + DVB_FRAME], i as i64);
+            i += DVB_FRAME;
+        }
+    }
+    ms_log::debugm_hot!(
+        "popped {} bytes from fifo up to index {}, rlen {}, lbuf {}, left in fifo {}",
+        popped,
+        i,
+        ad.rlen,
+        max_len,
+        fifo.write_index.wrapping_sub(*ri)
+    );
 }
 
 impl Ddci {
@@ -523,6 +649,7 @@ impl Ddci {
             now_unix: None,
             table_trace: None,
             balance_policy: CamBalancePolicy::Slots,
+            psi_scratch: Vec::new(),
             sync_version: 1,
         }
     }
@@ -1903,6 +2030,11 @@ impl Ddci {
 
     /// `push_ts_to_adapter`: fills null/free slots of the adapter buffer from the CAM FIFO.
     pub fn push_ts_to_adapter(&mut self, dev: usize, ad: &mut TsBuffer, mapping: &[u16; 8192]) {
+        let max_len = ad.buf.len();
+        self.push_ts_to_adapter_with(dev, ad, mapping, max_len);
+    }
+
+    fn push_ts_to_adapter_cached(&mut self, dev: usize, ad: &mut TsBuffer, max_len: usize) {
         let Some(d) = self.devices.get_mut(&dev) else {
             return;
         };
@@ -1910,65 +2042,42 @@ impl Ddci {
         if ad_idx >= d.read_index.len() {
             return;
         }
-        let lbuf = ad.buf.len();
-        let mut i = 0usize;
-        let mut popped = 0usize;
-        while i + DVB_FRAME < lbuf {
-            if i < ad.rlen && pid_from_ts(&ad.buf[i..]) != 0x1FFF {
-                i += DVB_FRAME;
-                continue;
-            }
-            let ri = &mut d.read_index[ad_idx];
-            // R13: report the DDCI device id (the device map key), not the
-            // adapter index that reads the FIFO.
-            let n = d.fifo.pop_offset(
-                &mut ad.buf[i..i + DVB_FRAME],
-                ri,
-                i64::try_from(dev).unwrap_or(i64::MAX),
-            );
-            if n == 0 {
-                break;
-            }
-            popped += n;
-            let pid = pid_from_ts(&ad.buf[i..]);
-            let dpid = mapping[usize::from(pid & 0x1FFF)];
-            if dpid == 0 {
-                // Not mapped to this adapter: drop it and reuse the slot.
-                ms_log::debugm_hot!(
-                    "Skipping pid {}, ddci_pid {} on adapter {} DDCI {}",
-                    pid,
-                    dpid,
-                    ad.id,
-                    d.id
-                );
-                set_pid_ts(&mut ad.buf[i..], 0x1FFF);
-                continue;
-            }
-            set_pid_ts(&mut ad.buf[i..], dpid);
-            if i >= ad.rlen {
-                ad.rlen = i + DVB_FRAME;
-            }
-            ms_log::debugm_hot!(
-                "DDCI {} pid {} -> AD {} pid {}, pos {}, len {}, left {} [ri {}]",
-                d.id,
-                pid,
-                ad.id,
-                dpid,
-                i / DVB_FRAME,
-                n,
-                d.fifo.write_index.wrapping_sub(*ri),
-                *ri
-            );
-            ms_log::dump_packets!("DDCI -> AD", &ad.buf[i..i + DVB_FRAME], i as i64);
-            i += DVB_FRAME;
+        let Some(cache) = d.map_cache.get(&ad.id) else {
+            return;
+        };
+        push_from_fifo_to_adapter(
+            dev,
+            d.id,
+            &d.fifo,
+            &mut d.read_index[ad_idx],
+            ad,
+            &cache.dd_ad,
+            max_len,
+        );
+    }
+
+    fn push_ts_to_adapter_with(
+        &mut self,
+        dev: usize,
+        ad: &mut TsBuffer,
+        mapping: &[u16; 8192],
+        max_len: usize,
+    ) {
+        let Some(d) = self.devices.get_mut(&dev) else {
+            return;
+        };
+        let ad_idx = usize::from(ad.id);
+        if ad_idx >= d.read_index.len() {
+            return;
         }
-        ms_log::debugm_hot!(
-            "popped {} bytes from fifo up to index {}, rlen {}, lbuf {}, left in fifo {}",
-            popped,
-            i,
-            ad.rlen,
-            lbuf,
-            d.fifo.write_index.wrapping_sub(d.read_index[ad_idx])
+        push_from_fifo_to_adapter(
+            dev,
+            d.id,
+            &d.fifo,
+            &mut d.read_index[ad_idx],
+            ad,
+            mapping,
+            max_len,
         );
     }
 
@@ -1979,21 +2088,13 @@ impl Ddci {
         dev: usize,
         programs: &mut ProgramTable,
     ) -> Option<PreparedDdciWrite> {
-        let maps = self.prepare_device_maps(dev, ad.id, programs)?;
-        let runs = self.collect_ts_runs(
-            ad,
-            dev,
-            maps.dev_id,
-            &maps.ad_dd,
-            &maps.ecm_pids,
-            maps.classes.as_deref(),
-        );
+        let dev_id = self.prepare_device_maps(dev, ad.id, programs)?;
+        let runs = self.collect_ts_runs(ad, dev, dev_id);
         if runs.is_empty() {
             return Some(PreparedDdciWrite {
-                dev_id: maps.dev_id,
+                dev_id,
                 data: Vec::new(),
                 runs,
-                dd_ad: maps.dd_ad,
             });
         }
         let psi = self.build_psi_tail(dev, ad.id, programs);
@@ -2009,16 +2110,23 @@ impl Ddci {
         if let Some(d) = self.devices.get_mut(&dev) {
             d.record_tx_bytes(data.len(), now_ms);
         }
-        Some(PreparedDdciWrite {
-            dev_id: maps.dev_id,
-            data,
-            runs,
-            dd_ad: maps.dd_ad,
-        })
+        Some(PreparedDdciWrite { dev_id, data, runs })
     }
 
     /// Completes a write batch: nulls sent packets and pops CAM FIFO output into `ad`.
     pub fn finish_ts_write(&mut self, dev: usize, ad: &mut TsBuffer, prepared: PreparedDdciWrite) {
+        let max_len = ad.buf.len();
+        self.finish_ts_write_capped(dev, ad, prepared, max_len);
+    }
+
+    /// Like [`Self::finish_ts_write`], growing `ad.buf` on demand up to `max_len` without pre-zeroing.
+    pub fn finish_ts_write_capped(
+        &mut self,
+        dev: usize,
+        ad: &mut TsBuffer,
+        prepared: PreparedDdciWrite,
+        max_len: usize,
+    ) {
         for &(s, l) in &prepared.runs {
             for j in (s..s + l).step_by(DVB_FRAME) {
                 if j + DVB_FRAME <= ad.buf.len() {
@@ -2026,7 +2134,7 @@ impl Ddci {
                 }
             }
         }
-        self.push_ts_to_adapter(dev, ad, &prepared.dd_ad);
+        self.push_ts_to_adapter_cached(dev, ad, max_len);
     }
 
     fn prepare_device_maps(
@@ -2034,15 +2142,18 @@ impl Ddci {
         dev: usize,
         aid: u16,
         programs: &ProgramTable,
-    ) -> Option<PreparedDeviceMaps> {
-        let d = self.devices.get(&dev)?;
+    ) -> Option<i32> {
+        let trace_on = self.table_trace.is_some();
+        let d = self.devices.get_mut(&dev)?;
         if !d.enabled || !self.adapters.contains_key(&(d.id as u16)) {
             return None;
         }
         let dev_id = d.id;
-        let mut ad_dd = [0u16; 8192];
-        let mut dd_ad = [0u16; 8192];
-        let mut ec = 0usize;
+        let cache = d.map_cache.entry(aid).or_insert_with(AdapterMapCache::new);
+
+        // Compare live rewrite pairs against cached ones without heap allocation.
+        let mut pairs_match = true;
+        let mut pair_idx = 0usize;
         for m in d.mapping.values().filter(|m| m.ad == aid && m.rewrite) {
             let Ok(dpid) = u16::try_from(m.ddci_pid) else {
                 continue;
@@ -2050,33 +2161,117 @@ impl Ddci {
             if dpid > 0x1FFF {
                 continue;
             }
-            ad_dd[usize::from(m.pid & 0x1FFF)] = dpid;
-            dd_ad[usize::from(dpid)] = m.pid & 0x1FFF;
-            ec += 1;
-            ms_log::debugm_hot!(
-                "Using pid {} in adapter {} as pid {} in DDCI {}",
-                m.pid,
-                aid,
-                m.ddci_pid,
-                dev_id
-            );
+            let pid = m.pid & 0x1FFF;
+            if cache.last_pairs.get(pair_idx) != Some(&(pid, dpid)) {
+                pairs_match = false;
+                break;
+            }
+            pair_idx += 1;
         }
-        let classes = self.table_trace.is_some().then(|| {
-            let mut classes = vec![0u8; 8192];
+        if pair_idx != cache.last_pairs.len() {
+            pairs_match = false;
+        }
+        if !pairs_match {
+            for &(old_pid, old_dpid) in &cache.last_pairs {
+                cache.ad_dd[usize::from(old_pid)] = 0;
+                cache.dd_ad[usize::from(old_dpid)] = 0;
+            }
+            cache.last_pairs.clear();
+            for m in d.mapping.values().filter(|m| m.ad == aid && m.rewrite) {
+                let Ok(dpid) = u16::try_from(m.ddci_pid) else {
+                    continue;
+                };
+                if dpid > 0x1FFF {
+                    continue;
+                }
+                let pid = m.pid & 0x1FFF;
+                cache.ad_dd[usize::from(pid)] = dpid;
+                cache.dd_ad[usize::from(dpid)] = pid;
+                cache.last_pairs.push((pid, dpid));
+            }
+        }
+        let ec = cache.last_pairs.len();
+        if ms_log::debug_enabled(DEFAULT_LOG) {
+            for &(pid, dpid) in &cache.last_pairs {
+                ms_log::debugm_hot!(
+                    "Using pid {} in adapter {} as pid {} in DDCI {}",
+                    pid,
+                    aid,
+                    dpid,
+                    dev_id
+                );
+            }
+        }
+
+        // Refresh ECM bitset only when the adapter's ECM PID list changed.
+        let mut ecms_match = true;
+        let mut ecm_idx = 0usize;
+        'ecm_chk: for program in programs.iter().filter(|p| p.adapter == aid) {
+            for ca in &program.caids {
+                let pid = ca.pid & 0x1FFF;
+                if cache.last_ecms.get(ecm_idx) != Some(&pid) {
+                    ecms_match = false;
+                    break 'ecm_chk;
+                }
+                ecm_idx += 1;
+            }
+        }
+        if ecm_idx != cache.last_ecms.len() {
+            ecms_match = false;
+        }
+        if !ecms_match {
+            for &old_pid in &cache.last_ecms {
+                let p = usize::from(old_pid);
+                cache.ecm_pids[p >> 6] &= !(1u64 << (p & 63));
+            }
+            cache.last_ecms.clear();
             for program in programs.iter().filter(|p| p.adapter == aid) {
                 for ca in &program.caids {
-                    classes[usize::from(ca.pid & 0x1FFF)] = CLASS_ECM;
+                    let pid = ca.pid & 0x1FFF;
+                    let p = usize::from(pid);
+                    cache.ecm_pids[p >> 6] |= 1u64 << (p & 63);
+                    cache.last_ecms.push(pid);
                 }
             }
-            for &(_, pid) in d.emm_pids.iter().filter(|(a, _)| *a == aid) {
-                classes[usize::from(pid & 0x1FFF)] = CLASS_EMM;
-            }
-            classes
-        });
-        if let (Some(trace), Some(classes)) = (self.table_trace.as_mut(), classes.as_deref()) {
-            trace.retain_ecm(dev_id, aid, classes);
         }
-        let d = self.devices.get_mut(&dev)?;
+
+        if trace_on {
+            let mut emms_match = true;
+            let mut emm_idx = 0usize;
+            for &(_, raw_pid) in d.emm_pids.iter().filter(|(a, _)| *a == aid) {
+                let pid = raw_pid & 0x1FFF;
+                if cache.last_emms.get(emm_idx) != Some(&pid) {
+                    emms_match = false;
+                    break;
+                }
+                emm_idx += 1;
+            }
+            if emm_idx != cache.last_emms.len() {
+                emms_match = false;
+            }
+            if cache.classes.is_none() || !ecms_match || !emms_match {
+                let classes = cache.classes.get_or_insert_with(|| Box::new([0u8; 8192]));
+                classes.fill(0);
+                for &pid in &cache.last_ecms {
+                    classes[usize::from(pid)] = CLASS_ECM;
+                }
+                cache.last_emms.clear();
+                for &(_, raw_pid) in d.emm_pids.iter().filter(|(a, _)| *a == aid) {
+                    let pid = raw_pid & 0x1FFF;
+                    classes[usize::from(pid)] = CLASS_EMM;
+                    cache.last_emms.push(pid);
+                }
+            }
+            if let (Some(trace), Some(classes)) =
+                (self.table_trace.as_mut(), cache.classes.as_deref())
+            {
+                trace.retain_ecm(dev_id, aid, classes);
+            }
+        } else {
+            cache.classes = None;
+            cache.last_emms.clear();
+        }
+
         let ad_idx = usize::from(aid);
         if ec == 0 {
             if let Some(ri) = d.read_index.get_mut(ad_idx) {
@@ -2098,20 +2293,7 @@ impl Ddci {
             }
             *init = true;
         }
-        let mut ecm_pids = [0u64; 128];
-        for program in programs.iter().filter(|p| p.adapter == aid) {
-            for ca in &program.caids {
-                let p = usize::from(ca.pid & 0x1FFF);
-                ecm_pids[p >> 6] |= 1u64 << (p & 63);
-            }
-        }
-        Some(PreparedDeviceMaps {
-            dev_id,
-            ad_dd,
-            dd_ad,
-            ecm_pids,
-            classes,
-        })
+        Some(dev_id)
     }
 
     fn collect_ts_runs(
@@ -2119,12 +2301,19 @@ impl Ddci {
         ad: &mut TsBuffer,
         dev: usize,
         dev_id: i32,
-        ad_dd: &[u16; 8192],
-        ecm_pids: &[u64; 128],
-        classes: Option<&[u8]>,
     ) -> Vec<(usize, usize)> {
         let mut ecm_pkts = 0u64;
         let mut runs: Vec<(usize, usize)> = Vec::new();
+        let Some(d) = self.devices.get(&dev) else {
+            return runs;
+        };
+        let Some(cache) = d.map_cache.get(&ad.id) else {
+            return runs;
+        };
+        let ad_dd = &*cache.ad_dd;
+        let ecm_pids = &cache.ecm_pids;
+        let classes = cache.classes.as_deref();
+        let trace = &mut self.table_trace;
         let mut i = 0;
         let limit = ad.rlen.min(ad.buf.len());
         while i + DVB_FRAME <= limit {
@@ -2137,7 +2326,7 @@ impl Ddci {
                         ecm_pkts += 1;
                     }
                     let class = classes.map_or(0, |c| c[usize::from(pid)]);
-                    if let Some(trace) = self.table_trace.as_mut().filter(|_| class != 0) {
+                    if let Some(trace) = trace.as_mut().filter(|_| class != 0) {
                         // Counted before the write: a short write still counts.
                         trace.packet(dev_id, ad.id, pid, class, b, wall_now_ms);
                     }
@@ -2167,13 +2356,43 @@ impl Ddci {
         runs
     }
 
+    fn psi_due(&self, dev: usize, aid: u16, programs: &ProgramTable) -> bool {
+        let Some(d) = self.devices.get(&dev) else {
+            return false;
+        };
+        let ctime = self.now_ms;
+        if d.psi_changed
+            || ctime.wrapping_sub(d.last_pat) > 500
+            || ctime.wrapping_sub(d.last_sdt) > 500
+        {
+            return true;
+        }
+        d.slots().into_iter().any(|i| {
+            let slot = d.pmt[i];
+            ctime.wrapping_sub(slot.last_pmt) > 100
+                && programs.get(slot.id).is_some_and(|p| p.adapter == aid)
+        })
+    }
+
     fn build_psi_tail(&mut self, dev: usize, aid: u16, programs: &mut ProgramTable) -> Vec<u8> {
-        let mut psi = vec![0u8; MAX_CHANNELS_ON_CI * 1500 - 1];
-        let psi_len = self.add_psi(dev, &mut psi, aid, programs);
-        let len = usize::try_from(psi_len).unwrap_or(0).min(psi.len());
-        ms_log::hexdump!("PSI -> ", &psi[..len]);
-        psi.truncate(len);
-        psi
+        if !self.psi_due(dev, aid, programs) {
+            return Vec::new();
+        }
+        let mut scratch = std::mem::take(&mut self.psi_scratch);
+        let want = MAX_CHANNELS_ON_CI * 1500 - 1;
+        if scratch.len() < want {
+            scratch.resize(want, 0);
+        }
+        let psi_len = self.add_psi(dev, &mut scratch, aid, programs);
+        let len = usize::try_from(psi_len).unwrap_or(0).min(scratch.len());
+        ms_log::hexdump!("PSI -> ", &scratch[..len]);
+        let out = if len > 0 {
+            scratch[..len].to_vec()
+        } else {
+            Vec::new()
+        };
+        self.psi_scratch = scratch;
+        out
     }
 
     /// `ddci_process_ts`: sends the adapter's mapped packets plus PSI to the CI, then pulls CAM output back.
@@ -2184,17 +2403,10 @@ impl Ddci {
         programs: &mut ProgramTable,
         ci: &mut dyn CiWriter,
     ) {
-        let Some(maps) = self.prepare_device_maps(dev, ad.id, programs) else {
+        let Some(dev_id) = self.prepare_device_maps(dev, ad.id, programs) else {
             return;
         };
-        let runs = self.collect_ts_runs(
-            ad,
-            dev,
-            maps.dev_id,
-            &maps.ad_dd,
-            &maps.ecm_pids,
-            maps.classes.as_deref(),
-        );
+        let runs = self.collect_ts_runs(ad, dev, dev_id);
         if !runs.is_empty() {
             let psi = self.build_psi_tail(dev, ad.id, programs);
             // Every write ends with a null packet: the FPGA reads in 128 byte units (#1437).
@@ -2213,7 +2425,7 @@ impl Ddci {
             ms_log::debugm_hot!(
                 "writing {} bytes to DDCI device {}, fd {}, sock {}",
                 bytes,
-                maps.dev_id,
+                dev_id,
                 ci.fd(),
                 ci.socket()
             );
@@ -2221,7 +2433,7 @@ impl Ddci {
             if rb != bytes as isize {
                 ms_log::log!(
                     "ddci_process_ts: write incomplete to DDCI {},fd {}, wrote {} out of {} (iop {}{}), errno {}: {}",
-                    maps.dev_id,
+                    dev_id,
                     ci.fd(),
                     rb,
                     bytes,
@@ -2238,7 +2450,8 @@ impl Ddci {
                 set_pid_ts(&mut ad.buf[j..], 0x1FFF);
             }
         }
-        self.push_ts_to_adapter(dev, ad, &maps.dd_ad);
+        let max_len = ad.buf.len();
+        self.push_ts_to_adapter_cached(dev, ad, max_len);
     }
 
     /// `ddci_read_sec_data`: CAM output into the device FIFO.

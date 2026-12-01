@@ -578,6 +578,53 @@ fn poll_wait_events(fd: RawFd, events: libc::c_short, timeout_ms: i32) -> ms_tun
     ms_tuner::WaitReadable::Ready
 }
 
+/// Sends connected-UDP datagrams via `sendmmsg(2)` without copying payloads.
+/// Returns `(msgs_sent, bytes_sent, optional_error)` for exact partial-send handling.
+#[cfg(target_os = "linux")]
+pub fn sendmmsg_udp(
+    fd: RawFd,
+    slices: &[io::IoSlice<'_>],
+    ranges: &[(usize, usize)],
+) -> (usize, usize, Option<io::Error>) {
+    const MAX_BATCH: usize = 64;
+    let mut total_msgs = 0usize;
+    let mut total_bytes = 0usize;
+    let mut pos = 0usize;
+    while pos < ranges.len() {
+        let count = (ranges.len() - pos).min(MAX_BATCH);
+        // SAFETY: zeroed mmsghdr storage is initialized before passing to sendmmsg.
+        let mut msgs: [libc::mmsghdr; MAX_BATCH] = unsafe { std::mem::zeroed() };
+        for (slot, &(start, len)) in ranges[pos..pos + count].iter().enumerate() {
+            let iov_slice = &slices[start..start + len];
+            msgs[slot].msg_hdr.msg_iov = iov_slice.as_ptr() as *mut libc::iovec;
+            msgs[slot].msg_hdr.msg_iovlen = iov_slice.len() as _;
+        }
+        // SAFETY: fd is a connected UDP socket and `msgs[..count]` borrow live `slices`.
+        let rc = unsafe { libc::sendmmsg(fd, msgs.as_mut_ptr(), count as libc::c_uint, 0) };
+        if rc < 0 {
+            let err = io::Error::last_os_error();
+            if err.kind() == io::ErrorKind::Interrupted {
+                continue;
+            }
+            return (total_msgs, total_bytes, Some(err));
+        }
+        let sent = rc as usize;
+        if sent == 0 {
+            return (
+                total_msgs,
+                total_bytes,
+                Some(io::Error::from(io::ErrorKind::WouldBlock)),
+            );
+        }
+        for msg in &msgs[..sent] {
+            total_bytes += msg.msg_len as usize;
+        }
+        total_msgs += sent;
+        pos += sent;
+    }
+    (total_msgs, total_bytes, None)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -621,5 +668,39 @@ mod tests {
             poll_wait_writable(tx.as_raw_fd(), 10),
             ms_tuner::WaitReadable::ErrOrHup
         );
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn sendmmsg_udp_delivers_vectored_datagrams() {
+        use std::os::fd::AsRawFd;
+
+        let recv = UdpSocket::bind("127.0.0.1:0").unwrap();
+        let addr = recv.local_addr().unwrap();
+        let send = UdpSocket::bind("127.0.0.1:0").unwrap();
+        send.connect(addr).unwrap();
+        recv.set_read_timeout(Some(Duration::from_secs(1))).unwrap();
+
+        let h1 = b"HDR1";
+        let d1 = b"payload-one";
+        let h2 = b"HDR2";
+        let d2 = b"payload-two";
+        let slices = [
+            io::IoSlice::new(h1),
+            io::IoSlice::new(d1),
+            io::IoSlice::new(h2),
+            io::IoSlice::new(d2),
+        ];
+        let ranges = [(0, 2), (2, 2)];
+        let (msgs, bytes, err) = sendmmsg_udp(send.as_raw_fd(), &slices, &ranges);
+        assert!(err.is_none());
+        assert_eq!(msgs, 2);
+        assert_eq!(bytes, h1.len() + d1.len() + h2.len() + d2.len());
+
+        let mut buf = [0u8; 64];
+        let n1 = recv.recv(&mut buf).unwrap();
+        assert_eq!(&buf[..n1], b"HDR1payload-one");
+        let n2 = recv.recv(&mut buf).unwrap();
+        assert_eq!(&buf[..n2], b"HDR2payload-two");
     }
 }
