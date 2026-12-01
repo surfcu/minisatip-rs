@@ -2,8 +2,9 @@
 
 use super::clock::Clock;
 use super::consts::*;
-use super::device::{ApduSink, CaDevice, CaState, HostEvent, LinkMode, UnsolicitedMmi};
+use super::device::{ApduSink, CaDevice, CaMode, CaState, HostEvent, LinkMode, UnsolicitedMmi};
 use super::link::{AdapterInfo, AdapterKind, CaOpener};
+use std::collections::BTreeSet;
 use std::sync::Arc;
 
 /// `TABLES_RESULT_*` returned by `dvbca_init_dev`.
@@ -39,6 +40,8 @@ pub struct CaRegistry {
     cam_recovery_zap_guard: bool,
     /// Opt-in Step 3 (`--cam-recovery-reset`), applied to every slot (off by default).
     cam_recovery_reset: bool,
+    /// `/dev/ciN` slots currently claimed by Enigma2 DVR loopbacks (`ddci_loopback_owns_slot`).
+    loopback_slots: BTreeSet<u32>,
 }
 
 fn index(i: i32) -> Option<usize> {
@@ -60,7 +63,31 @@ impl CaRegistry {
             cam_recovery_ms: 0,
             cam_recovery_zap_guard: true,
             cam_recovery_reset: false,
+            loopback_slots: BTreeSet::new(),
         }
+    }
+
+    /// Marks `/dev/ci{slot}` as claimed by an Enigma2 loopback DDCI adapter.
+    pub fn claim_loopback_slot(&mut self, slot: u32) {
+        self.loopback_slots.insert(slot);
+    }
+
+    /// Releases a loopback claim on `/dev/ci{slot}` so live tuners may use it.
+    pub fn release_loopback_slot(&mut self, slot: u32) {
+        self.loopback_slots.remove(&slot);
+    }
+
+    /// True when any Enigma2 loopback currently owns `/dev/ci{slot}`.
+    pub fn loopback_owns_slot(&self, slot: u32) -> bool {
+        self.enigma && self.loopback_slots.contains(&slot)
+    }
+
+    /// True when a live Enigma2 tuner currently holds `/dev/ci{slot}` open.
+    pub fn slot_live_held(&self, slot: u32) -> bool {
+        self.devices
+            .iter()
+            .flatten()
+            .any(|c| c.has_link() && c.ca_mode == CaMode::Enigma && c.ci_slot == slot)
     }
 
     /// Sets the directory CI+ authdata is cached in (`opts.cache_dir`).
@@ -220,9 +247,44 @@ impl CaRegistry {
         if !matches!(ad.kind, AdapterKind::Dvb | AdapterKind::Ci) {
             return InitResult::NoRetry;
         }
-        let mut link = match opener.open(&ad.ca_path(self.enigma)) {
+        let mode = ad.ca_mode(self.enigma);
+        let ci_slot = match mode {
+            CaMode::EnigmaDdci => {
+                let Some(slot) = ad.ci_slot else {
+                    ms_log::log!("no usable CI slot for loopback adapter {}", ad.id);
+                    return InitResult::NoRetry;
+                };
+                ms_log::log!("loopback adapter {} auto-picked CI slot {}", ad.id, slot);
+                slot
+            }
+            CaMode::Enigma => {
+                let slot = u32::try_from(ad.id).unwrap_or(0);
+                // Loopback owns its CI slot; the enigma tuner stands down.
+                if self.loopback_owns_slot(slot) {
+                    ms_log::log!(
+                        "CI slot {} owned by the loopback, skip adapter {}",
+                        slot,
+                        ad.id
+                    );
+                    return InitResult::NoRetry;
+                }
+                slot
+            }
+            CaMode::Dvb | CaMode::Ddci => ad.fe,
+        };
+        let ca_path = ad.ca_path(self.enigma);
+        let mut link = match opener.open(&ca_path) {
             Ok(l) => l,
-            Err(_) if self.enigma && self.has_ci => {
+            Err(_) if mode == CaMode::EnigmaDdci => {
+                // Loopback with no stack fails loudly instead of inheriting has_ci.
+                ms_log::log!(
+                    "No CA device for loopback adapter {}: file {}",
+                    ad.id,
+                    ca_path
+                );
+                return InitResult::NoRetry;
+            }
+            Err(_) if mode.is_enigma() && self.has_ci => {
                 ms_log::log!(
                     "No CA device detected on adapter {}: enabling already registered CAs",
                     ad.id
@@ -233,13 +295,13 @@ impl CaRegistry {
                 ms_log::log!(
                     "No CA device detected on adapter {}: file {}",
                     ad.id,
-                    ad.ca_path(self.enigma)
+                    ca_path
                 );
                 return InitResult::NoRetry;
             }
         };
         link.flush_input();
-        let enigma = self.enigma;
+        let is_enigma = mode.is_enigma();
         #[cfg(feature = "ci-plus")]
         let cache_dir = self.cache_dir.clone();
         #[cfg(feature = "ci-plus")]
@@ -249,7 +311,9 @@ impl CaRegistry {
         let c = self.device(i);
         c.set_link(Some(link));
         c.id = i;
-        c.mode = if enigma {
+        c.ci_slot = ci_slot;
+        c.ca_mode = mode;
+        c.mode = if is_enigma {
             LinkMode::Enigma
         } else {
             LinkMode::Tpdu
@@ -286,12 +350,12 @@ impl CaRegistry {
             }
             c.set_ciplus_paths(&cert_dir, &cache_dir);
         }
-        if !enigma && !c.slot_present() {
+        if !is_enigma && !c.slot_present() {
             ms_log::log!("CA {}: no module in slot, deferring init", c.id);
             c.init_failed();
             return InitResult::Retry;
         }
-        let ok = if enigma {
+        let ok = if is_enigma {
             c.init_enigma()
         } else {
             c.init_en50221()

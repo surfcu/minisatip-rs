@@ -89,6 +89,7 @@ enum OptId {
     SatipReceiveBuffer,
     ClientSendBuffer,
     HwDescrambler,
+    EnigmaDdci,
     SdtCharset,
 }
 
@@ -555,6 +556,12 @@ const OPTIONS: &[OptSpec] = &[
         short: None,
         kind: ArgKind::None,
         id: OptId::HwDescrambler,
+    },
+    OptSpec {
+        long: "enigma-ddci",
+        short: None,
+        kind: ArgKind::None,
+        id: OptId::EnigmaDdci,
     },
 ];
 
@@ -1080,6 +1087,7 @@ impl Parser<'_> {
             }
             OptId::CaChannels => self.parse_ca_channels(value),
             OptId::HwDescrambler => self.opts.hw_descrambler = true,
+            OptId::EnigmaDdci => self.opts.enigma_ddci = true,
             OptId::SdtCharset => {
                 let charset = parse_sdt_charset_opt(value);
                 if charset < 0 {

@@ -35,6 +35,26 @@ pub enum LinkMode {
     Enigma,
 }
 
+/// CI stack owner (`ca_mode` in ca.h): live tuner, hardware DDCI, enigma tuner, loopback.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub enum CaMode {
+    #[default]
+    Dvb,
+    Ddci,
+    Enigma,
+    EnigmaDdci,
+}
+
+impl CaMode {
+    /// Both enigma modes drive `/dev/ciN` with bare SPDUs.
+    pub const fn is_enigma(self) -> bool {
+        matches!(self, Self::Enigma | Self::EnigmaDdci)
+    }
+}
+
+/// Enigma2 boxes expose at most two CI slots (`MAX_ENIGMA_CI_SLOTS`).
+pub const MAX_ENIGMA_CI_SLOTS: u32 = 2;
+
 /// Result of one read callback: C++ returns 1 (data or retry) or 0 (close the socket).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum ReadOutcome {
@@ -256,6 +276,10 @@ pub struct CaDevice {
     pub enabled: bool,
     pub state: CaState,
     pub mode: LinkMode,
+    /// `/dev/ciN` and tsmux slot; may differ from `id` for `CaMode::EnigmaDdci`.
+    pub ci_slot: u32,
+    /// CI stack ownership mode (set at `init_dev`).
+    pub ca_mode: CaMode,
     pub(super) link: Option<Box<dyn CaLink>>,
     pub(super) sock: Option<u64>,
     generation: u64,
@@ -370,6 +394,8 @@ impl CaDevice {
             enabled: false,
             state: CaState::Inactive,
             mode: LinkMode::Tpdu,
+            ci_slot: id as u32,
+            ca_mode: CaMode::Dvb,
             link: None,
             sock: None,
             generation: 0,

@@ -238,6 +238,8 @@ fn long_only_options_table() {
         10 * 1024
     );
     assert!(parse(&["--hw-descrambler"]).hw_descrambler);
+    assert!(!parse(&[]).enigma_ddci);
+    assert!(parse(&["--enigma-ddci"]).enigma_ddci);
     assert_eq!(
         parse(&["--sdt-charset", "latin1"]).sdt_charset,
         ms_config::DVB_CHARSET_LATIN1
@@ -320,6 +322,7 @@ fn every_long_option_is_recognized() {
         &["--ci", "0"],
         &["--ca-channels", "0:1"],
         &["--hw-descrambler"],
+        &["--enigma-ddci"],
     ];
     for values in cases {
         let outcome = parse_args(&args(values));

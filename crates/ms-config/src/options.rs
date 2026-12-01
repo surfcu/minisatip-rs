@@ -467,6 +467,8 @@ pub struct Options {
     pub signal_force: SignalForce,
     /// Enigma2 mode (default detection is not done by the parser).
     pub enigma: bool,
+    /// `--enigma-ddci`: enable Enigma2 DVR loopback DDCI (#1527).
+    pub enigma_ddci: bool,
     /// `--hw-descrambler`.
     pub hw_descrambler: bool,
     /// `-s` satip servers, comma separated.
@@ -645,6 +647,7 @@ impl Default for Options {
             snr_multiplier: 1.0,
             signal_force: SignalForce::default(),
             enigma: false,
+            enigma_ddci: false,
             hw_descrambler: false,
             satip_servers: None,
             satip_xml: None,

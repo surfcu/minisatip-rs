@@ -447,26 +447,8 @@ impl Runtime {
             let _ = first_ddci_slot;
         }
         #[cfg(all(feature = "linux-dvb", target_os = "linux"))]
-        if !replay_enabled && !opts.disable_dvb {
-            let dvbca = crate::dvbca::Dvbca::spawn(
-                ca.dvbca_settings(),
-                Box::new(ms_ca_drivers::en50221::sys::DvbCaOpener),
-                Arc::new(ms_ca_drivers::en50221::SystemClock::default()),
-            )
-            .map_err(|error| format!("cannot start the CA thread: {error}"))?;
-            ca.attach_dvbca(&mut scheduler, dvbca);
-            if opts.hw_descrambler {
-                let hw = crate::hw::Hw::new(ms_ca_drivers::hw_descrambler::LinuxCaDevice);
-                ca.attach_hw(&mut scheduler, hw);
-            } else {
-                // hw_descrambler.cpp:532-533 (`init_hw_descrambler` when disabled).
-                ms_log::log!(
-                    "hw_descrambler: --hw-descrambler not enabled, hardware descrambler disabled"
-                );
-            }
-        }
-        #[cfg(all(feature = "linux-dvb", target_os = "linux"))]
         if !replay_enabled {
+            let enigma_ddci = opts.enigma && opts.enigma_ddci && !opts.disable_dvb;
             // find_ddci_adapter: DDCI registers before the tuners get their stages.
             let nodes = if opts.disable_dvb {
                 ms_log::log!("DVBCI device detection disabled");
@@ -474,27 +456,71 @@ impl Runtime {
             } else {
                 crate::ddci::linux::find()
             };
-            let hub = (!nodes.is_empty()).then(crate::ddci::DdciHub::new);
-            if let Some(hub) = hub.as_ref() {
+            if opts.enigma && !opts.enigma_ddci && !opts.disable_dvb {
+                ms_log::logl!(
+                    ms_log::LOG_DDCI,
+                    "enigma loopback disabled, pass --enigma-ddci to enable"
+                );
+            }
+            let hub = (!nodes.is_empty() || enigma_ddci).then(crate::ddci::DdciHub::new);
+            // tables.cpp:420: with --enigma-ddci, DDCI registers before DVBCA.
+            if enigma_ddci && let Some(hub) = hub.as_ref() {
                 ca.attach_ddci(&mut scheduler, hub.clone());
             }
-            spawn_dvb_adapters(
+            if !opts.disable_dvb {
+                let dvbca = crate::dvbca::Dvbca::spawn(
+                    ca.dvbca_settings(),
+                    Box::new(ms_ca_drivers::en50221::sys::DvbCaOpener),
+                    Arc::new(ms_ca_drivers::en50221::SystemClock::default()),
+                )
+                .map_err(|error| format!("cannot start the CA thread: {error}"))?;
+                ca.attach_dvbca(&mut scheduler, dvbca);
+                if opts.hw_descrambler {
+                    let hw = crate::hw::Hw::new(ms_ca_drivers::hw_descrambler::LinuxCaDevice);
+                    ca.attach_hw(&mut scheduler, hw);
+                } else {
+                    // hw_descrambler.cpp:532-533 (`init_hw_descrambler` when disabled).
+                    ms_log::log!(
+                        "hw_descrambler: --hw-descrambler not enabled, hardware descrambler disabled"
+                    );
+                }
+            }
+            if !enigma_ddci && let Some(hub) = hub.as_ref() {
+                ca.attach_ddci(&mut scheduler, hub.clone());
+            }
+            let deferred_dvb_ca = spawn_dvb_adapters(
                 opts,
                 &mut scheduler,
                 &mut handles,
                 Some(Arc::clone(&bandwidth)),
                 &mut ca,
+                enigma_ddci,
             )?;
             if let Some(hub) = hub {
-                spawn_ddci_adapters(
-                    opts,
-                    &nodes,
-                    &hub,
-                    &mut scheduler,
-                    &mut handles,
-                    Some(Arc::clone(&bandwidth)),
-                    &mut ca,
-                )?;
+                if !nodes.is_empty() {
+                    spawn_ddci_adapters(
+                        opts,
+                        &nodes,
+                        &hub,
+                        &mut scheduler,
+                        &mut handles,
+                        Some(Arc::clone(&bandwidth)),
+                        &mut ca,
+                    )?;
+                }
+                if enigma_ddci {
+                    spawn_enigma_loopback_adapters(
+                        opts,
+                        &hub,
+                        &mut scheduler,
+                        &mut handles,
+                        Some(Arc::clone(&bandwidth)),
+                        &mut ca,
+                    )?;
+                }
+            }
+            for info in deferred_dvb_ca {
+                ca.dvbca_init_dev(info);
             }
         }
 
@@ -2265,13 +2291,9 @@ fn spawn_replay_ddci(
         scheduler.post_tune_adapter(aid);
         ca.adapter_added(scheduler, aid);
         if spec.has_ca {
-            ca.dvbca_init_dev(ms_ca_drivers::en50221::AdapterInfo {
-                id: aid as i32,
-                enabled: true,
-                kind: ms_ca_drivers::en50221::AdapterKind::Ci,
-                pa: aid as u32,
-                fe: 0,
-            });
+            ca.dvbca_init_dev(ms_ca_drivers::en50221::AdapterInfo::ci(
+                aid as i32, aid as u32, 0,
+            ));
         }
     }
     Ok(())
@@ -2550,11 +2572,13 @@ fn spawn_dvb_adapters(
     handles: &mut [Option<AdapterHandle>],
     bandwidth: Option<Arc<Bandwidth>>,
     ca: &mut CaRuntime,
-) -> Result<(), String> {
+    defer_dvbca: bool,
+) -> Result<Vec<ms_ca_drivers::en50221::AdapterInfo>, String> {
     if opts.disable_dvb {
         ms_log::log!("DVB device detection disabled");
-        return Ok(());
+        return Ok(Vec::new());
     }
+    let mut deferred_dvbca = Vec::new();
     let frontends = linux_dvb::enumerate(&LinuxDeviceTree, &LinuxFrontendProbe);
     let buffer = usize::try_from(opts.adapter_buffer)
         .ok()
@@ -2622,11 +2646,16 @@ fn spawn_dvb_adapters(
                     let bridge = DataPlaneTuner::from_handle(&handle);
                     handles[aid] = Some(handle);
                     // init_hw -> pmt_init_device -> dvbca_init_dev (ca.cpp:3891).
-                    ca.dvbca_init_dev(ms_ca_drivers::en50221::AdapterInfo::dvb(
+                    let ca_info = ms_ca_drivers::en50221::AdapterInfo::dvb(
                         aid as i32,
                         frontend.path_adapter,
                         frontend.path_frontend,
-                    ));
+                    );
+                    if defer_dvbca {
+                        deferred_dvbca.push(ca_info);
+                    } else {
+                        ca.dvbca_init_dev(ca_info);
+                    }
                     // adapter.cpp:360: end of the C++ init_hw for this device.
                     ms_log::log!(
                         "done opening adapter {} delivery systems: {} {} {} {}",
@@ -2661,7 +2690,7 @@ fn spawn_dvb_adapters(
             master_registry.register_master(mid, Box::new(sec));
         }
     }
-    Ok(())
+    Ok(deferred_dvbca)
 }
 
 /// Opens each DDCI device as a CI adapter after the tuners (`find_ddci_adapter`,
@@ -2734,13 +2763,109 @@ fn spawn_ddci_adapters(
         handles[aid] = Some(handle);
         scheduler.post_tune_adapter(aid);
         ca.adapter_added(scheduler, aid);
-        ca.dvbca_init_dev(ms_ca_drivers::en50221::AdapterInfo {
-            id: aid as i32,
+        ca.dvbca_init_dev(ms_ca_drivers::en50221::AdapterInfo::ci(
+            aid as i32, node.pa, node.fe,
+        ));
+    }
+    Ok(())
+}
+
+/// Discovers and opens Enigma2 4K DVR loopback DDCI adapters (`--enigma-ddci`, #1527).
+#[cfg(all(feature = "linux-dvb", target_os = "linux"))]
+fn spawn_enigma_loopback_adapters(
+    opts: &Options,
+    hub: &crate::ddci::DdciHub,
+    scheduler: &mut Scheduler,
+    handles: &mut [Option<AdapterHandle>],
+    bandwidth: Option<Arc<Bandwidth>>,
+    ca: &mut CaRuntime,
+) -> Result<(), String> {
+    let mut used_adapters = std::collections::BTreeSet::new();
+    let mut disabled_adapters = std::collections::BTreeSet::new();
+    let mut used_pa0_fns = std::collections::BTreeSet::new();
+    for aid in 0..MAX_ADAPTERS {
+        if scheduler.is_disabled(aid) {
+            disabled_adapters.insert(aid);
+        }
+        if let Some(ad) = scheduler.adapter(aid) {
+            used_adapters.insert(aid);
+            if ad.config.enabled
+                && !scheduler.is_disabled(aid)
+                && ad.config.phy_adapter == 0
+                && ad.config.phy_frontend >= 0
+            {
+                used_pa0_fns.insert(ad.config.phy_frontend as u32);
+            }
+        } else if handles.get(aid).is_some_and(Option::is_some) {
+            used_adapters.insert(aid);
+        }
+    }
+    let owned_slots: std::collections::BTreeSet<u32> = hub
+        .lock()
+        .ddci
+        .devices
+        .values()
+        .filter_map(|d| (d.loopback && d.slot_claimed).then_some(d.ci_slot)?)
+        .collect();
+    let candidates = crate::enigma_ddci::discover_loopbacks(
+        &crate::enigma_ddci::SysLoopbackFs,
+        &used_adapters,
+        &disabled_adapters,
+        &used_pa0_fns,
+        &owned_slots,
+    );
+    let buffer = usize::try_from(opts.adapter_buffer)
+        .ok()
+        .filter(|size| *size > 0)
+        .unwrap_or(ms_net::dataplane::ADAPTER_BUFFER);
+    for cand in candidates {
+        let Ok(opened) = crate::enigma_ddci::linux::open(
+            cand.aid,
+            cand.pa,
+            cand.fn_num,
+            cand.ci_slot,
+            opts.dvr_buffer,
+            hub.clone(),
+        ) else {
+            continue;
+        };
+        let (writer, reader) = ca.ci_io(cand.aid, Box::new(opened.writer), Box::new(opened.reader));
+        hub.open_loopback_device(
+            cand.aid,
+            Some(cand.ci_slot),
+            writer,
+            u8::try_from(cand.aid).is_ok_and(|id| opts.disable_cat.contains(&id)),
+            opened.push_cfg,
+            opened.on_first_channel,
+        );
+        let handle = spawn_adapter_with(
+            cand.aid,
+            reader,
+            buffer,
+            ms_net::dataplane::clamp_threshold(opts.udp_threshold),
+            opts.emulate_pids_all,
+            bandwidth.clone(),
+            ca.ci_stages(cand.aid),
+        )?;
+        handle.send(Command::KeepReading(true));
+        let bridge = DataPlaneTuner::from_handle(&handle);
+        let mut config = AdapterConfig {
             enabled: true,
-            kind: ms_ca_drivers::en50221::AdapterKind::Ci,
-            pa: node.pa,
-            fe: node.fe,
-        });
+            adapter_type: ms_sched::AdapterType::Ci,
+            ..AdapterConfig::default()
+        };
+        set_phy_numbers(&mut config, cand.pa, cand.fn_num);
+        scheduler.add_adapter(cand.aid, config, Box::new(bridge));
+        handles[cand.aid] = Some(handle);
+        scheduler.post_tune_adapter(cand.aid);
+        ca.adapter_added(scheduler, cand.aid);
+        ca.dvbca_claim_loopback_slot(cand.ci_slot);
+        ca.dvbca_init_dev(ms_ca_drivers::en50221::AdapterInfo::enigma_loopback(
+            cand.aid as i32,
+            cand.pa,
+            cand.fn_num,
+            Some(cand.ci_slot),
+        ));
     }
     Ok(())
 }

@@ -9,7 +9,8 @@ use std::time::Duration;
 
 use ms_ca::{CaCaps, CaDriver, CaService, EsStream, Program, ProgramTable, TablesResult};
 use ms_ca_drivers::en50221::device::{
-    ApduSink, CaDevice as CiDevice, CaPmtSink, CaState, CcKeyBytes, HostEvent, UnsolicitedMmi,
+    ApduSink, CaDevice as CiDevice, CaMode, CaPmtSink, CaState, CcKeyBytes, HostEvent,
+    UnsolicitedMmi,
 };
 use ms_ca_drivers::en50221::{AdapterInfo, CaOpener, CaRegistry, Clock, InitResult, ServiceWindow};
 use ms_config::Options;
@@ -224,6 +225,8 @@ impl WindowRecorder {
 /// Messages to the worker.
 enum Request {
     Init(AdapterInfo),
+    ClaimLoopbackSlot(u32),
+    ReleaseLoopbackSlot(u32),
     AddPmt {
         program: Box<Program>,
         update: bool,
@@ -354,6 +357,17 @@ impl Dvbca {
     /// `dvbca_init_dev` for an opened adapter; the result arrives as a notice.
     pub fn init_dev(&self, info: AdapterInfo) {
         let _ = self.requests.send(Request::Init(info));
+    }
+
+    /// Marks `/dev/ci{slot}` as owned by an Enigma2 loopback adapter.
+    pub fn claim_loopback_slot(&self, slot: u32) {
+        let _ = self.requests.send(Request::ClaimLoopbackSlot(slot));
+    }
+
+    /// Releases a loopback claim on `/dev/ci{slot}` so live tuners may reclaim it.
+    #[allow(dead_code)]
+    pub fn release_loopback_slot(&self, slot: u32) {
+        let _ = self.requests.send(Request::ReleaseLoopbackSlot(slot));
     }
 
     /// Next pending notice.
@@ -769,6 +783,8 @@ impl Worker {
 
     fn handle(&mut self, request: Request) {
         match request {
+            Request::ClaimLoopbackSlot(slot) => self.registry.claim_loopback_slot(slot),
+            Request::ReleaseLoopbackSlot(slot) => self.registry.release_loopback_slot(slot),
             Request::Init(info) => {
                 let Ok(id) = usize::try_from(info.id) else {
                     return;
@@ -776,11 +792,12 @@ impl Worker {
                 self.adapters.insert(id, info);
                 // A Retry leaves the slot enabled for the reconnect poller.
                 let result = self.registry.init_dev(&info, self.opener.as_mut());
-                // ca.cpp:3936-3941: on enigma2 an adapter without its own CI
-                // uses the registered ones, routed to it per PMT.
+                // ca.cpp:3936-3941: live enigma2 tuners without their own CI share
+                // registered live CAs; loopbacks drive their own stack exclusively.
                 let own_ci = self.registry.get(info.id).is_some_and(CiDevice::has_link);
+                let mode = info.ca_mode(self.registry.enigma);
                 if matches!(result, InitResult::Ok)
-                    && self.registry.enigma
+                    && mode == CaMode::Enigma
                     && !own_ci
                     && self.usable.insert(id)
                 {
@@ -910,15 +927,25 @@ impl Worker {
         }
     }
 
-    /// `dvbca_process_pmt` (ca.cpp:1232-1280). On enigma2 the CI is the one
-    /// whose CAIDs match, routed to the PMT's adapter first.
+    /// `dvbca_process_pmt` (ca.cpp:1232-1280). Live enigma2 tuners route a CI
+    /// to the PMT's adapter; CI/loopback adapters drive their own stack directly.
     fn add_pmt(&mut self, program: Program, update: bool) -> TablesResult {
         let adapter = usize::from(program.adapter);
         let pmt_id = program.id;
         let mut device = adapter;
         // None: the CI was not moved for this call (`prev_linked == -2`).
         let mut prev_linked = None;
-        if self.registry.enigma {
+        let ad_mode = self.adapters.get(&adapter).map_or_else(
+            || {
+                if self.registry.enigma {
+                    CaMode::Enigma
+                } else {
+                    CaMode::Dvb
+                }
+            },
+            |info| info.ca_mode(self.registry.enigma),
+        );
+        if ad_mode == CaMode::Enigma {
             let Some(found) = self.find_dvbca_for_pmt(&program) else {
                 return if self.any_ca_initializing() {
                     TablesResult::Retry
@@ -927,14 +954,18 @@ impl Worker {
                 };
             };
             device = found;
+            let ci_slot = self
+                .registry
+                .get(device as i32)
+                .map_or(device as u32, |d| d.ci_slot);
             let linked = self.linked.get(&device).copied().unwrap_or(0);
             prev_linked = Some(linked);
             // Detach the CI from the previous adapter.
             if linked != adapter as i32 {
                 self.set_tuner_input(-1, linked);
             }
-            self.set_tuner_input(device as i32, adapter as i32);
-            self.set_input_ci(device, adapter as i32);
+            self.set_tuner_input(ci_slot as i32, adapter as i32);
+            self.set_input_ci(ci_slot as usize, adapter as i32);
             self.linked.insert(device, adapter as i32);
         }
         let (Some(dev), Some(capmt)) = (
@@ -981,14 +1012,13 @@ impl Worker {
         result
     }
 
-    /// `find_dvbca_for_pmt` (ca.cpp:1186): the first initialised CI with a
-    /// CAID that matches the program.
+    /// `find_dvbca_for_pmt` (ca.cpp:1186): the first initialised live CI with a
+    /// CAID that matches the program; loopback stacks (`CaMode::EnigmaDdci`) are skipped.
     fn find_dvbca_for_pmt(&self, program: &Program) -> Option<usize> {
         self.capmt.iter().find_map(|(id, capmt)| {
-            let ready = self
-                .registry
-                .get(*id as i32)
-                .is_some_and(|dev| dev.state == CaState::Initialized);
+            let ready = self.registry.get(*id as i32).is_some_and(|dev| {
+                dev.state == CaState::Initialized && dev.ca_mode != CaMode::EnigmaDdci
+            });
             let matched = capmt
                 .caid_filter
                 .iter()
@@ -1026,24 +1056,36 @@ impl Worker {
         let Some(prev) = prev_linked.filter(|prev| *prev != adapter) else {
             return;
         };
+        let ci_slot = self
+            .registry
+            .get(device as i32)
+            .map_or(device as u32, |d| d.ci_slot);
         self.set_tuner_input(-1, adapter);
         if prev < 0 {
             self.linked.insert(device, -1);
             return;
         }
-        self.set_tuner_input(device as i32, prev);
-        self.set_input_ci(device, prev);
+        self.set_tuner_input(ci_slot as i32, prev);
+        self.set_input_ci(ci_slot as usize, prev);
         self.linked.insert(device, prev);
     }
 
     /// `set_input_ci` (ca.cpp:1141): the CI reads from the adapter's tuner.
     fn set_input_ci(&mut self, ci: usize, adapter: i32) {
-        let filename = format!("/proc/stb/tsmux/ci{ci}_input");
         let value = [b'A'.wrapping_add(adapter as u8)];
-        ms_log::log!("set_input_ci: {} -> {}", filename, char::from(value[0]));
-        if self.opener.write_file(&filename, &value).is_err() {
-            ms_log::log!("set_input_ci open failed, {}", filename);
+        let s = std::str::from_utf8(&value).unwrap_or("A");
+        let _ = self.set_ci_input_str(ci, s);
+    }
+
+    /// `set_ci_input_str` (ca.cpp:1158): writes an arbitrary tsmux input string for CI `ci`.
+    fn set_ci_input_str(&mut self, ci: usize, val: &str) -> bool {
+        let filename = format!("/proc/stb/tsmux/ci{ci}_input");
+        ms_log::log!("set_ci_input_str: {} -> {}", filename, val);
+        if self.opener.write_file(&filename, val.as_bytes()).is_err() {
+            ms_log::log!("set_ci_input_str open failed, {}", filename);
+            return false;
         }
+        true
     }
 
     /// `set_tuner_input` (ca.cpp:1155): the adapter reads through the CI, or
@@ -5070,6 +5112,44 @@ mod ciplus_worker_tests {
                     if pmts == &[(program.id, program.generation)]
             )),
             "closing the CA session must release offered PMTs: {released:?}"
+        );
+    }
+
+    // Ported from #1527 test_dvbca_ci_adapter_no_routing & test_loopback_capmt_sends_at_once:
+    // loopback CI drives its own stack without moving tsmux, and live PMTs cannot steal it.
+    #[test]
+    fn enigma_ddci_ci_adapter_skips_tsmux_routing_and_live_pmt_cannot_steal_it() {
+        let (mut worker, writes, _rx) = enigma_worker();
+        ready_ci(&mut worker, 10, 0x0B00);
+        {
+            let dev = worker.registry.device(10);
+            dev.ca_mode = CaMode::EnigmaDdci;
+            dev.ci_slot = 0;
+        }
+        worker
+            .adapters
+            .insert(10, AdapterInfo::enigma_loopback(10, 0, 12, Some(0)));
+        worker.adapters.insert(0, AdapterInfo::dvb(0, 0, 0));
+
+        // Live DVB tuner PMT must not steal the EnigmaDdci loopback stack.
+        let mut live = program_from_service(&service());
+        live.adapter = 0;
+        live.id = 1;
+        assert_eq!(worker.add_pmt(live, false), TablesResult::NoRetry);
+        assert!(
+            writes.lock().unwrap().is_empty(),
+            "live PMT must not route tsmux onto a loopback CI"
+        );
+
+        // Shadow PMT on loopback adapter 10 hits its own stack with zero tsmux writes.
+        let mut shadow = program_from_service(&service());
+        shadow.adapter = 10;
+        shadow.id = 2;
+        // ready_ci has no CA session so CAPMT returns Retry, proving it reached device 10 directly.
+        assert_eq!(worker.add_pmt(shadow, false), TablesResult::Retry);
+        assert!(
+            writes.lock().unwrap().is_empty(),
+            "loopback CI adapter must never move tsmux inputs"
         );
     }
 }

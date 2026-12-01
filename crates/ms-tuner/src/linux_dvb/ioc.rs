@@ -100,6 +100,9 @@ pub struct DvbIoctls {
     pub dmx_set_source: u32,
     pub dmx_add_pid: u32,
     pub dmx_remove_pid: u32,
+    pub video_freeze: u32,
+    pub video_continue: u32,
+    pub video_fast_forward: u32,
 }
 
 /// `sizeof(struct dvb_frontend_info)`.
@@ -138,6 +141,9 @@ impl DvbIoctls {
             dmx_set_source: layout.iow(o, 49, 4),
             dmx_add_pid: layout.iow(o, 51, 2),
             dmx_remove_pid: layout.iow(o, 52, 2),
+            video_freeze: layout.io(o, 23),
+            video_continue: layout.io(o, 24),
+            video_fast_forward: layout.io(o, 31),
         }
     }
 }
@@ -172,6 +178,9 @@ mod tests {
         assert_eq!(io.dmx_set_source, 0x4004_6f31);
         assert_eq!(io.dmx_add_pid, 0x4002_6f33);
         assert_eq!(io.dmx_remove_pid, 0x4002_6f34);
+        assert_eq!(io.video_freeze, 0x0000_6f17);
+        assert_eq!(io.video_continue, 0x0000_6f18);
+        assert_eq!(io.video_fast_forward, 0x0000_6f1f);
     }
 
     // 32-bit ARM differs only in sizeof(struct dtv_properties) == 8.
@@ -199,6 +208,9 @@ mod tests {
         assert_eq!(io.dmx_set_pes_filter, 0x8014_6f2c);
         assert_eq!(io.dmx_set_filter, 0x803c_6f2b);
         assert_eq!(io.dmx_add_pid, 0x8002_6f33);
+        assert_eq!(io.video_freeze, 0x2000_6f17);
+        assert_eq!(io.video_continue, 0x2000_6f18);
+        assert_eq!(io.video_fast_forward, 0x2000_6f1f);
     }
 
     #[cfg(target_arch = "x86_64")]

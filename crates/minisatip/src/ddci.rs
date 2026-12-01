@@ -26,6 +26,16 @@ const COALESCE_WAIT: Duration = Duration::from_micros(1500);
 /// Maximum retry window on persistent EAGAIN/short writes before dropping a chunk.
 const WRITE_STALL_TIMEOUT: Duration = Duration::from_millis(200);
 const DROP_LOG_GAP: Duration = Duration::from_secs(5);
+const LOOPBACK_DROP_LOG_GAP: Duration = Duration::from_secs(10);
+/// Loopback push ring cap: 188-aligned ~2 MB (~500 ms at 4 MB/s, #1527).
+pub(crate) const DDCI_PUSH_BACKLOG_MAX: usize = 188 * 10240;
+/// Loopback push write chunk: 188-aligned 188 KiB (enigma filepush size, #1527).
+const DDCI_PUSH_CHUNK: usize = 188 * 1024;
+/// Stall threshold before loopback micro-kick re-primes the BCM playpump (#1527).
+pub(crate) const DDCI_KICK_STALL_MS: u64 = 1000;
+/// Minimum interval between consecutive loopback micro-kicks (#1527).
+pub(crate) const DDCI_KICK_MIN_MS: u64 = 500;
+const LOOPBACK_EAGAIN_WAIT: Duration = Duration::from_micros(100);
 #[cfg(target_os = "linux")]
 const POLLOUT_SLICE_MS: i32 = 5;
 
@@ -46,23 +56,74 @@ pub(crate) struct CiWriterStats {
     pub payload_bytes: u64,
     pub dropped_batches: u64,
     pub dropped_bytes: u64,
+    pub shed_bytes: u64,
     pub queued_bytes: usize,
 }
 
-#[derive(Default)]
+/// Callback & timing policy for Enigma2 loopback writer stall recovery (#1527).
+#[derive(Clone)]
+pub(crate) struct LoopbackPushConfig {
+    pub kick: Arc<dyn Fn() + Send + Sync>,
+    pub stall_ms: u64,
+    pub min_kick_ms: u64,
+}
+
+impl LoopbackPushConfig {
+    pub(crate) fn new(kick: Arc<dyn Fn() + Send + Sync>) -> Self {
+        Self {
+            kick,
+            stall_ms: DDCI_KICK_STALL_MS,
+            min_kick_ms: DDCI_KICK_MIN_MS,
+        }
+    }
+}
+
+#[derive(Clone)]
+enum CiWriterMode {
+    Hardware { coalesce_wait: Duration },
+    Loopback(LoopbackPushConfig),
+}
+
 struct CiWriteQueue {
     queue: VecDeque<Vec<u8>>,
     queued_bytes: usize,
+    in_flight_bytes: usize,
     closed: bool,
     exited: bool,
     flush_req: u64,
     flush_done: u64,
     dropped_batches: u64,
     dropped_bytes: u64,
+    shed_bytes: u64,
     last_drop_log: Option<Instant>,
+    last_push_write: Instant,
+    last_kick: Option<Instant>,
     writes: u64,
     null_flushes: u64,
     payload_bytes: u64,
+}
+
+impl Default for CiWriteQueue {
+    fn default() -> Self {
+        Self {
+            queue: VecDeque::new(),
+            queued_bytes: 0,
+            in_flight_bytes: 0,
+            closed: false,
+            exited: false,
+            flush_req: 0,
+            flush_done: 0,
+            dropped_batches: 0,
+            dropped_bytes: 0,
+            shed_bytes: 0,
+            last_drop_log: None,
+            last_push_write: Instant::now(),
+            last_kick: None,
+            writes: 0,
+            null_flushes: 0,
+            payload_bytes: 0,
+        }
+    }
 }
 
 struct CiWriteShared {
@@ -86,9 +147,10 @@ impl CiWriteShared {
     }
 }
 
-/// Decoupled per-CI writer thread: coalesces batches and appends `0x1FFF` only on idle edges.
+/// Decoupled per-CI writer thread: hardware idle-edge coalescer or loopback push loop.
 struct CiWriterTask {
     dev: usize,
+    mode: CiWriterMode,
     shared: Arc<CiWriteShared>,
     thread: Mutex<Option<std::thread::JoinHandle<()>>>,
 }
@@ -97,10 +159,11 @@ impl CiWriterTask {
     fn spawn(
         dev: usize,
         writer: Box<dyn CiWriter + Send>,
-        coalesce_wait: Duration,
+        mode: CiWriterMode,
     ) -> Result<Self, (std::io::Error, Box<dyn CiWriter + Send>)> {
         let shared = Arc::new(CiWriteShared::new());
         let worker_shared = Arc::clone(&shared);
+        let worker_mode = mode.clone();
         let writer_slot = Arc::new(Mutex::new(Some(writer)));
         let worker_slot = Arc::clone(&writer_slot);
         let spawned = std::thread::Builder::new()
@@ -111,11 +174,12 @@ impl CiWriterTask {
                     .unwrap_or_else(PoisonError::into_inner)
                     .take()
                     .expect("writer present");
-                run_ci_writer(dev, ci, worker_shared, coalesce_wait);
+                run_ci_writer(dev, ci, worker_shared, worker_mode);
             });
         match spawned {
             Ok(handle) => Ok(Self {
                 dev,
+                mode,
                 shared,
                 thread: Mutex::new(Some(handle)),
             }),
@@ -134,46 +198,101 @@ impl CiWriterTask {
         if payload.is_empty() {
             return;
         }
-        let mut q = self
-            .shared
-            .state
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner);
-        if q.closed {
-            return;
-        }
-        let mut evicted_batches = 0u64;
-        let mut evicted_bytes = 0u64;
-        while !q.queue.is_empty()
-            && q.queued_bytes.saturating_add(payload.len()) > MAX_CI_QUEUE_BYTES
-        {
-            let Some(old) = q.queue.pop_front() else {
-                break;
-            };
-            q.queued_bytes = q.queued_bytes.saturating_sub(old.len());
-            evicted_batches += 1;
-            evicted_bytes += old.len() as u64;
-        }
-        if evicted_batches > 0 {
-            q.dropped_batches = q.dropped_batches.saturating_add(evicted_batches);
-            q.dropped_bytes = q.dropped_bytes.saturating_add(evicted_bytes);
-            let now = Instant::now();
-            if q.last_drop_log
-                .is_none_or(|prev| now.duration_since(prev) >= DROP_LOG_GAP)
-            {
-                q.last_drop_log = Some(now);
-                ms_log::log!(
-                    "DDCI {}: write queue full ({} B cap), dropped {} batches ({} B total)",
-                    self.dev,
-                    MAX_CI_QUEUE_BYTES,
-                    q.dropped_batches,
-                    q.dropped_bytes
-                );
+        let kick_cb = {
+            let mut q = self
+                .shared
+                .state
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner);
+            if q.closed {
+                return;
             }
+            match &self.mode {
+                CiWriterMode::Hardware { .. } => {
+                    let mut evicted_batches = 0u64;
+                    let mut evicted_bytes = 0u64;
+                    while !q.queue.is_empty()
+                        && q.queued_bytes.saturating_add(payload.len()) > MAX_CI_QUEUE_BYTES
+                    {
+                        let Some(old) = q.queue.pop_front() else {
+                            break;
+                        };
+                        q.queued_bytes = q.queued_bytes.saturating_sub(old.len());
+                        evicted_batches += 1;
+                        evicted_bytes += old.len() as u64;
+                    }
+                    if evicted_batches > 0 {
+                        q.dropped_batches = q.dropped_batches.saturating_add(evicted_batches);
+                        q.dropped_bytes = q.dropped_bytes.saturating_add(evicted_bytes);
+                        let now = Instant::now();
+                        if q.last_drop_log
+                            .is_none_or(|prev| now.duration_since(prev) >= DROP_LOG_GAP)
+                        {
+                            q.last_drop_log = Some(now);
+                            ms_log::log!(
+                                "DDCI {}: write queue full ({} B cap), dropped {} batches ({} B total)",
+                                self.dev,
+                                MAX_CI_QUEUE_BYTES,
+                                q.dropped_batches,
+                                q.dropped_bytes
+                            );
+                        }
+                    }
+                    q.queued_bytes = q.queued_bytes.saturating_add(payload.len());
+                    q.queue.push_back(payload);
+                    self.shared.cvar.notify_all();
+                    None
+                }
+                CiWriterMode::Loopback(cfg) => {
+                    let now = Instant::now();
+                    let pending = q.queued_bytes.saturating_add(q.in_flight_bytes);
+                    if pending == 0 {
+                        q.last_push_write = now;
+                    }
+                    // Loopback never overwrites queued bytes: full ring drops newest (#1527).
+                    if pending.saturating_add(payload.len()) > DDCI_PUSH_BACKLOG_MAX {
+                        q.dropped_batches = q.dropped_batches.saturating_add(1);
+                        q.dropped_bytes = q.dropped_bytes.saturating_add(payload.len() as u64);
+                        if q.last_drop_log
+                            .is_none_or(|prev| now.duration_since(prev) >= LOOPBACK_DROP_LOG_GAP)
+                        {
+                            q.last_drop_log = Some(now);
+                            ms_log::log!(
+                                "DDCI {}: push ring full, dropped {} bytes total",
+                                self.dev,
+                                q.dropped_bytes
+                            );
+                        }
+                    } else {
+                        q.queued_bytes = q.queued_bytes.saturating_add(payload.len());
+                        q.queue.push_back(payload);
+                        self.shared.cvar.notify_all();
+                    }
+                    let backlog = q.queued_bytes.saturating_add(q.in_flight_bytes);
+                    let stall = now.duration_since(q.last_push_write);
+                    let stall_limit = Duration::from_millis(cfg.stall_ms);
+                    let min_gap = Duration::from_millis(cfg.min_kick_ms);
+                    if stall > stall_limit
+                        && q.last_kick
+                            .is_none_or(|prev| now.duration_since(prev) > min_gap)
+                    {
+                        q.last_kick = Some(now);
+                        ms_log::log!(
+                            "DDCI {}: kick stall={}ms backlog={}KB",
+                            self.dev,
+                            stall.as_millis(),
+                            backlog / 1024
+                        );
+                        Some(Arc::clone(&cfg.kick))
+                    } else {
+                        None
+                    }
+                }
+            }
+        };
+        if let Some(kick) = kick_cb {
+            kick();
         }
-        q.queued_bytes = q.queued_bytes.saturating_add(payload.len());
-        q.queue.push_back(payload);
-        self.shared.cvar.notify_all();
     }
 
     #[cfg(test)]
@@ -208,6 +327,7 @@ impl CiWriterTask {
             payload_bytes: q.payload_bytes,
             dropped_batches: q.dropped_batches,
             dropped_bytes: q.dropped_bytes,
+            shed_bytes: q.shed_bytes,
             queued_bytes: q.queued_bytes,
         }
     }
@@ -227,33 +347,48 @@ impl Drop for CiWriterTask {
             .unwrap_or_else(PoisonError::into_inner);
         q.closed = true;
         self.shared.cvar.notify_all();
-        let Some(handle) = handle else {
-            return;
-        };
-        let deadline = Instant::now() + ms_net::dataplane::SHUTDOWN_JOIN_TIMEOUT;
-        while !q.exited {
-            let Some(rem) = deadline.checked_duration_since(Instant::now()) else {
-                break;
-            };
-            let (guard, wait) = self
-                .shared
-                .cvar
-                .wait_timeout(q, rem)
-                .unwrap_or_else(PoisonError::into_inner);
-            q = guard;
-            if wait.timed_out() {
-                break;
+        if let Some(handle) = handle {
+            let deadline = Instant::now() + ms_net::dataplane::SHUTDOWN_JOIN_TIMEOUT;
+            while !q.exited {
+                let Some(rem) = deadline.checked_duration_since(Instant::now()) else {
+                    break;
+                };
+                let (guard, wait) = self
+                    .shared
+                    .cvar
+                    .wait_timeout(q, rem)
+                    .unwrap_or_else(PoisonError::into_inner);
+                q = guard;
+                if wait.timed_out() {
+                    break;
+                }
+            }
+            if q.exited {
+                drop(q);
+                let _ = handle.join();
+                q = self
+                    .shared
+                    .state
+                    .lock()
+                    .unwrap_or_else(PoisonError::into_inner);
+            } else {
+                ms_log::log!(
+                    "DDCI {} writer thread did not exit within {} ms, detaching",
+                    self.dev,
+                    ms_net::dataplane::SHUTDOWN_JOIN_TIMEOUT.as_millis()
+                );
             }
         }
-        if q.exited {
-            drop(q);
-            let _ = handle.join();
-        } else {
+        if matches!(self.mode, CiWriterMode::Loopback(_)) && q.queued_bytes > 0 {
+            let left = q.queued_bytes;
             ms_log::log!(
-                "DDCI {} writer thread did not exit within {} ms, detaching",
+                "DDCI {}: push stop shedding {} backlog bytes",
                 self.dev,
-                ms_net::dataplane::SHUTDOWN_JOIN_TIMEOUT.as_millis()
+                left
             );
+            q.shed_bytes = q.shed_bytes.saturating_add(left as u64);
+            q.queue.clear();
+            q.queued_bytes = 0;
         }
     }
 }
@@ -261,12 +396,16 @@ impl Drop for CiWriterTask {
 #[derive(Clone)]
 enum CiWriterHandle {
     Async(Arc<CiWriterTask>),
-    Sync(Arc<Mutex<Box<dyn CiWriter + Send>>>),
+    Sync {
+        writer: Arc<Mutex<Box<dyn CiWriter + Send>>>,
+        append_null: bool,
+    },
 }
 
 impl CiWriterHandle {
-    fn spawn(dev: usize, writer: Box<dyn CiWriter + Send>, coalesce_wait: Duration) -> Self {
-        match CiWriterTask::spawn(dev, writer, coalesce_wait) {
+    fn spawn(dev: usize, writer: Box<dyn CiWriter + Send>, mode: CiWriterMode) -> Self {
+        let append_null = matches!(mode, CiWriterMode::Hardware { .. });
+        match CiWriterTask::spawn(dev, writer, mode) {
             Ok(task) => Self::Async(Arc::new(task)),
             Err((err, writer)) => {
                 ms_log::log!(
@@ -274,7 +413,10 @@ impl CiWriterHandle {
                     dev,
                     err
                 );
-                Self::Sync(Arc::new(Mutex::new(writer)))
+                Self::Sync {
+                    writer: Arc::new(Mutex::new(writer)),
+                    append_null,
+                }
             }
         }
     }
@@ -285,8 +427,13 @@ impl CiWriterHandle {
         }
         match self {
             Self::Async(task) => task.enqueue(payload),
-            Self::Sync(writer) => {
-                payload.extend_from_slice(&NULL_PACKET);
+            Self::Sync {
+                writer,
+                append_null,
+            } => {
+                if *append_null {
+                    payload.extend_from_slice(&NULL_PACKET);
+                }
                 let mut ci = writer.lock().unwrap_or_else(PoisonError::into_inner);
                 write_chunk_sync(&mut **ci, dev, &payload);
             }
@@ -304,7 +451,7 @@ impl CiWriterHandle {
     fn stats(&self) -> CiWriterStats {
         match self {
             Self::Async(task) => task.stats(),
-            Self::Sync(_) => CiWriterStats::default(),
+            Self::Sync { .. } => CiWriterStats::default(),
         }
     }
 }
@@ -320,9 +467,9 @@ impl Drop for ExitGuard {
     }
 }
 
-fn drain_into(q: &mut CiWriteQueue, scratch: &mut Vec<u8>) {
+fn drain_into(q: &mut CiWriteQueue, scratch: &mut Vec<u8>, max_chunk: usize) {
     while let Some(front) = q.queue.front() {
-        if !scratch.is_empty() && scratch.len() + front.len() > MAX_WRITE_CHUNK_BYTES {
+        if !scratch.is_empty() && scratch.len() + front.len() > max_chunk {
             break;
         }
         let Some(chunk) = q.queue.pop_front() else {
@@ -337,9 +484,13 @@ fn run_ci_writer(
     dev: usize,
     mut ci: Box<dyn CiWriter + Send>,
     shared: Arc<CiWriteShared>,
-    coalesce_wait: Duration,
+    mode: CiWriterMode,
 ) {
     let _exit = ExitGuard(Arc::clone(&shared));
+    let (coalesce_wait, max_chunk, is_loopback) = match mode {
+        CiWriterMode::Hardware { coalesce_wait } => (coalesce_wait, MAX_WRITE_CHUNK_BYTES, false),
+        CiWriterMode::Loopback(_) => (Duration::ZERO, DDCI_PUSH_CHUNK, true),
+    };
     let mut scratch = Vec::with_capacity(COALESCE_TARGET_BYTES + DVB_FRAME);
     loop {
         let (going_idle, drained_flush, payload_len) = {
@@ -351,12 +502,13 @@ fn run_ci_writer(
                 }
                 q = shared.cvar.wait(q).unwrap_or_else(PoisonError::into_inner);
             }
-            if q.queue.is_empty() && q.closed {
+            if q.closed && (is_loopback || q.queue.is_empty()) {
                 break;
             }
             scratch.clear();
-            drain_into(&mut q, &mut scratch);
-            if scratch.len() < COALESCE_TARGET_BYTES
+            drain_into(&mut q, &mut scratch, max_chunk);
+            if !is_loopback
+                && scratch.len() < COALESCE_TARGET_BYTES
                 && q.queue.is_empty()
                 && !q.closed
                 && q.flush_done == q.flush_req
@@ -367,7 +519,7 @@ fn run_ci_writer(
                     && !q.closed
                     && q.flush_done == q.flush_req
                 {
-                    drain_into(&mut q, &mut scratch);
+                    drain_into(&mut q, &mut scratch, max_chunk);
                     if scratch.len() >= COALESCE_TARGET_BYTES || !q.queue.is_empty() {
                         break;
                     }
@@ -379,7 +531,7 @@ fn run_ci_writer(
                         .wait_timeout(q, rem)
                         .unwrap_or_else(PoisonError::into_inner);
                     q = guard;
-                    drain_into(&mut q, &mut scratch);
+                    drain_into(&mut q, &mut scratch, max_chunk);
                     if wait.timed_out() || !q.queue.is_empty() {
                         break;
                     }
@@ -387,23 +539,67 @@ fn run_ci_writer(
             }
             let going_idle = q.queue.is_empty();
             let drained_flush = if going_idle { q.flush_req } else { 0 };
+            q.in_flight_bytes = scratch.len();
             (going_idle, drained_flush, scratch.len())
         };
-        // Append one 0x1FFF null packet only on active-to-idle edges (#1437/#1447, DEV-304).
-        if going_idle {
-            scratch.extend_from_slice(&NULL_PACKET);
+        if is_loopback {
+            write_chunk_loopback(&mut *ci, dev, &scratch, &shared);
+        } else {
+            // Append one 0x1FFF null packet only on active-to-idle edges (#1437/#1447, DEV-304).
+            if going_idle {
+                scratch.extend_from_slice(&NULL_PACKET);
+            }
+            write_chunk(&mut *ci, dev, &scratch, &shared);
         }
-        write_chunk(&mut *ci, dev, &scratch, &shared);
         let mut q = shared.state.lock().unwrap_or_else(PoisonError::into_inner);
+        q.in_flight_bytes = 0;
         q.writes = q.writes.saturating_add(1);
         q.payload_bytes = q.payload_bytes.saturating_add(payload_len as u64);
-        if going_idle {
+        if !is_loopback && going_idle {
             q.null_flushes = q.null_flushes.saturating_add(1);
         }
         if drained_flush > q.flush_done {
             q.flush_done = drained_flush;
             shared.cvar.notify_all();
         }
+    }
+}
+
+fn write_chunk_loopback(
+    ci: &mut dyn CiWriter,
+    dev: usize,
+    buf: &[u8],
+    shared: &Arc<CiWriteShared>,
+) {
+    let total = buf.len();
+    let mut sent = 0usize;
+    while sent < total && !shared.is_closed() {
+        let slice = &buf[sent..];
+        let rb = ci.writev(&[slice]);
+        if rb > 0 {
+            sent = sent.saturating_add(rb as usize).min(total);
+            let mut q = shared.state.lock().unwrap_or_else(PoisonError::into_inner);
+            q.last_push_write = Instant::now();
+            continue;
+        }
+        let err = ci.last_errno();
+        if rb < 0 && (err == libc::EAGAIN || err == libc::EWOULDBLOCK) {
+            // BCM playpump drivers ignore POLLOUT; retry after 100 us (#1527).
+            std::thread::sleep(LOOPBACK_EAGAIN_WAIT);
+            continue;
+        }
+        if rb < 0 && err == libc::EINTR {
+            continue;
+        }
+        if !shared.is_closed() && !(rb < 0 && err == libc::EBADF) {
+            ms_log::log!(
+                "DDCI {}: push write {} ({} queued)",
+                dev,
+                if rb == 0 { "zero" } else { ci.last_error() },
+                slice.len()
+            );
+        }
+        return;
     }
 }
 
@@ -506,6 +702,7 @@ pub struct DdciState {
     pub ddci: Ddci,
     pub programs: ProgramTable,
     writers: BTreeMap<usize, CiWriterHandle>,
+    first_channel_hooks: BTreeMap<usize, Arc<dyn Fn() + Send + Sync>>,
     origin: Instant,
 }
 
@@ -577,6 +774,7 @@ impl DdciHub {
                 ddci: Ddci::new(),
                 programs: ProgramTable::new(),
                 writers: BTreeMap::new(),
+                first_channel_hooks: BTreeMap::new(),
                 origin: Instant::now(),
             })),
             flags: Arc::new(DdciFlags::default()),
@@ -654,7 +852,7 @@ impl DdciHub {
         disable_cat: bool,
         coalesce_wait: Duration,
     ) {
-        let handle = CiWriterHandle::spawn(aid, writer, coalesce_wait);
+        let handle = CiWriterHandle::spawn(aid, writer, CiWriterMode::Hardware { coalesce_wait });
         let old = {
             let mut state = self.lock();
             state.ddci.create_adapter(aid as u16);
@@ -667,6 +865,45 @@ impl DdciHub {
             state.writers.insert(aid, handle)
         };
         drop(old);
+    }
+
+    /// `ddci_open_enigma`: opens an Enigma2 DVR loopback CI device (`--enigma-ddci`, #1527).
+    pub(crate) fn open_loopback_device(
+        &self,
+        aid: usize,
+        ci_slot: Option<u32>,
+        writer: Box<dyn CiWriter + Send>,
+        disable_cat: bool,
+        push_cfg: LoopbackPushConfig,
+        on_first_channel: Arc<dyn Fn() + Send + Sync>,
+    ) {
+        let handle = CiWriterHandle::spawn(aid, writer, CiWriterMode::Loopback(push_cfg));
+        let old = {
+            let mut state = self.lock();
+            state.ddci.create_adapter(aid as u16);
+            let mut device = ms_ca_drivers::ddci::DdciDevice::opened_loopback(aid as i32, ci_slot);
+            device.disable_cat = disable_cat;
+            state.ddci.devices.insert(aid, device);
+            state.ddci.bump_sync_version();
+            state.ddci.post_tune_ci(aid as u16);
+            state.first_channel_hooks.insert(aid, on_first_channel);
+            state.writers.insert(aid, handle)
+        };
+        drop(old);
+    }
+
+    /// Stops a loopback writer and releases its CI slot claim (`ddci_close_adapter`).
+    #[allow(dead_code)]
+    pub(crate) fn close_loopback_device(&self, aid: usize) -> Option<u32> {
+        let (old_writer, released) = {
+            let mut state = self.lock();
+            state.first_channel_hooks.remove(&aid);
+            let writer = state.writers.remove(&aid);
+            let slot = state.ddci.release_loopback_claim(aid);
+            (writer, slot)
+        };
+        drop(old_writer);
+        released
     }
 
     #[cfg(test)]
@@ -815,14 +1052,36 @@ pub struct DdciSink {
 impl CaSink for DdciSink {
     fn add_pmt(&mut self, service: &CaService, update: bool) -> TablesResult {
         let program = crate::dvbca::program_from_service(service);
-        let mut guard = self.hub.lock();
-        let state = &mut *guard;
-        state.ddci.now_ms = state.origin.elapsed().as_millis() as u64;
-        state.programs.insert(program.clone());
-        state.ddci.bump_sync_version();
-        state
-            .ddci
-            .process_pmt(service.adapter as u16, &program, update)
+        let (res, unpause_hooks) = {
+            let mut guard = self.hub.lock();
+            let state = &mut *guard;
+            let zero_before: Vec<usize> = state
+                .ddci
+                .devices
+                .iter()
+                .filter_map(|(&id, d)| (d.loopback && d.channels == 0).then_some(id))
+                .collect();
+            state.ddci.now_ms = state.origin.elapsed().as_millis() as u64;
+            state.programs.insert(program.clone());
+            state.ddci.bump_sync_version();
+            let res = state
+                .ddci
+                .process_pmt(service.adapter as u16, &program, update);
+            let hooks: Vec<Arc<dyn Fn() + Send + Sync>> = if res == TablesResult::Ok {
+                zero_before
+                    .into_iter()
+                    .filter(|&id| state.ddci.active_channel_count(id) == 1)
+                    .filter_map(|id| state.first_channel_hooks.get(&id).cloned())
+                    .collect()
+            } else {
+                Vec::new()
+            };
+            (res, hooks)
+        };
+        for hook in unpause_hooks {
+            hook();
+        }
+        res
     }
 
     fn del_pmt(&mut self, service: &CaService) -> TablesResult {
@@ -998,7 +1257,7 @@ pub mod linux {
     }
 
     impl DdciWriter {
-        fn new(file: File) -> Self {
+        pub(crate) fn new(file: File) -> Self {
             Self {
                 file,
                 errno: 0,
@@ -1057,9 +1316,7 @@ mod tests {
     use crate::ca::CaRuntime;
     use crate::dvbca::{Dvbca, DvbcaSettings};
     use ms_ca_drivers::en50221::link::{CA_CI_LINK, CA_CI_MODULE_PRESENT, CA_CI_MODULE_READY};
-    use ms_ca_drivers::en50221::{
-        AdapterInfo, AdapterKind, CaLink, CaOpener, SlotInfo, SystemClock,
-    };
+    use ms_ca_drivers::en50221::{AdapterInfo, CaLink, CaOpener, SlotInfo, SystemClock};
     use ms_config::Options;
     use ms_fakecam::{CamConfig, FakeCam};
     use ms_net::dataplane::{AdapterHandle, Command, DataPlaneConfig, DataPlaneTuner, Event};
@@ -1579,13 +1836,7 @@ mod tests {
         );
         sched.post_tune_adapter(1);
         ca.adapter_added(&mut sched, 1);
-        ca.dvbca_init_dev(AdapterInfo {
-            id: 1,
-            enabled: true,
-            kind: AdapterKind::Ci,
-            pa: 0,
-            fe: 0,
-        });
+        ca.dvbca_init_dev(AdapterInfo::ci(1, 0, 0));
         let handles = vec![Some(source), Some(ci)];
 
         // A client stream on the tuner asks for the service.

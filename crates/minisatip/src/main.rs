@@ -5,6 +5,7 @@ mod ddci;
 #[cfg(feature = "diag-log")]
 mod ddci_capture;
 mod dvbca;
+mod enigma_ddci;
 mod hw;
 #[cfg(unix)]
 mod replay_ca;

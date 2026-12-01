@@ -594,6 +594,14 @@ impl CaRuntime {
         self.sync_dirty = true;
     }
 
+    /// Marks `/dev/ci{slot}` as claimed by an Enigma2 loopback DDCI adapter.
+    #[cfg_attr(not(all(feature = "linux-dvb", target_os = "linux")), allow(dead_code))]
+    pub fn dvbca_claim_loopback_slot(&self, slot: u32) {
+        if let Some(state) = self.dvbca.as_ref() {
+            state.dvbca.claim_loopback_slot(slot);
+        }
+    }
+
     /// `dvbca_init_dev` for an opened DVB adapter.
     pub fn dvbca_init_dev(&self, info: AdapterInfo) {
         if info.kind == ms_ca_drivers::en50221::AdapterKind::Ci
@@ -3196,13 +3204,7 @@ mod ci_stage_tests {
             "nothing requested yet"
         );
 
-        ca.dvbca_init_dev(AdapterInfo {
-            id: 8,
-            enabled: true,
-            kind: ms_ca_drivers::en50221::AdapterKind::Ci,
-            pa: 0,
-            fe: 0,
-        });
+        ca.dvbca_init_dev(AdapterInfo::ci(8, 0, 0));
         assert!(hub.lock().ddci.is_ca_initializing(8));
         assert_eq!(
             hub.lock().ddci.process_pmt(2, &program, false),

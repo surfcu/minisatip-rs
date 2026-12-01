@@ -30,4 +30,8 @@ pub use transponder::*;
 #[cfg(target_os = "linux")]
 pub use backend::{DemuxMode, LinuxDvbTuner};
 #[cfg(target_os = "linux")]
-pub use sys::{LinuxDeviceTree, LinuxFrontendProbe, LinuxSecDevice};
+pub use sys::{
+    LinuxDeviceTree, LinuxFrontendProbe, LinuxSecDevice, accessible_r, accessible_rw, dmx_add_pid,
+    dmx_remove_pid, dmx_set_buffer_size, dmx_set_pes_filter_tap, dmx_set_source, dmx_stop,
+    dvr_prime_ioctl, video_continue, video_fast_forward, video_freeze,
+};

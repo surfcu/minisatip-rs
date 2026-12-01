@@ -235,6 +235,12 @@ pub struct DdciDevice {
     pub sdt_cc: i16,
     pub eit_cc: i16,
     pub disable_cat: bool,
+    /// True for an Enigma2 DVR loopback device (`--enigma-ddci`, #1527).
+    pub loopback: bool,
+    /// Claimed `/dev/ciN` slot for an Enigma2 loopback (`None` on hardware DDCI).
+    pub ci_slot: Option<u32>,
+    /// Reservation state for `ci_slot`; released on close so tuners may reclaim.
+    pub slot_claimed: bool,
     pub mapping: BTreeMap<(u16, u16), Mapping>,
     /// CAT-listed EMM pids, never swept by updates.
     pub emm_pids: BTreeSet<(u16, u16)>,
@@ -273,6 +279,9 @@ impl DdciDevice {
             sdt_cc: 0,
             eit_cc: 0,
             disable_cat: false,
+            loopback: false,
+            ci_slot: None,
+            slot_claimed: false,
             mapping: BTreeMap::new(),
             emm_pids: BTreeSet::new(),
             adapter_ecm_pkts: BTreeMap::new(),
@@ -347,6 +356,15 @@ impl DdciDevice {
     pub fn opened(id: i32) -> Self {
         let mut d = Self::new(id, MAX_CHANNELS_ON_CI);
         d.clear_slots();
+        d
+    }
+
+    /// State after `ddci_open_enigma` for an Enigma2 DVR loopback device.
+    pub fn opened_loopback(id: i32, ci_slot: Option<u32>) -> Self {
+        let mut d = Self::opened(id);
+        d.loopback = true;
+        d.ci_slot = ci_slot;
+        d.slot_claimed = ci_slot.is_some();
         d
     }
 
@@ -691,6 +709,63 @@ impl Ddci {
         self.devices.get(&i).filter(|d| d.enabled)
     }
 
+    /// True when `id` is an enabled Enigma2 DVR loopback DDCI device.
+    pub fn is_loopback(&self, id: usize) -> bool {
+        self.get_ddci(id as i32).is_some_and(|d| d.loopback)
+    }
+
+    /// True when any Enigma2 loopback currently claims `/dev/ci{slot}`.
+    pub fn loopback_owns_slot(&self, slot: u32) -> bool {
+        self.devices
+            .values()
+            .any(|d| d.loopback && d.slot_claimed && d.ci_slot == Some(slot))
+    }
+
+    /// Claimed `/dev/ciN` slot of loopback adapter `id`, or `None`.
+    pub fn loopback_slot_for(&self, id: usize) -> Option<u32> {
+        self.get_ddci(id as i32)
+            .filter(|d| d.loopback && d.slot_claimed)
+            .and_then(|d| d.ci_slot)
+    }
+
+    /// Releases a loopback device's CI slot claim on close.
+    pub fn release_loopback_claim(&mut self, id: usize) -> Option<u32> {
+        let d = self.devices.get_mut(&id)?;
+        if d.loopback {
+            d.slot_claimed = false;
+            return d.ci_slot;
+        }
+        None
+    }
+
+    /// Resets a device's output FIFO and all reader cursors (`ddci_output_shed`).
+    pub fn reset_output_fifo(&mut self, dev: usize) -> usize {
+        let Some(d) = self.devices.get_mut(&dev) else {
+            return 0;
+        };
+        let min_ri = d
+            .read_index
+            .iter()
+            .zip(d.read_index_init.iter())
+            .filter_map(|(&ri, &init)| init.then_some(ri))
+            .min()
+            .unwrap_or(0);
+        let left = d
+            .fifo
+            .write_index
+            .saturating_sub(min_ri)
+            .min(d.fifo.capacity() as u64) as usize;
+        d.fifo.reset();
+        d.read_index.fill(0);
+        d.read_index_init.fill(false);
+        left
+    }
+
+    /// Current active channel count of DDCI device `dev`.
+    pub fn active_channel_count(&self, dev: usize) -> i32 {
+        self.devices.get(&dev).map_or(0, |d| d.channels)
+    }
+
     /// `is_ca_initializing`.
     pub fn is_ca_initializing(&self, i: usize) -> bool {
         self.cams
@@ -808,14 +883,15 @@ impl Ddci {
         dev: usize,
         force_add_pid: bool,
     ) -> i32 {
-        if matches!(pid, 0 | 17 | 18) {
-            ms_log::log_and_return!(-1, "pid {} reserved on DDCI", pid);
-        }
         let Some(d) = self.devices.get_mut(&dev) else {
             return -1;
         };
+        if matches!(pid, 17 | 18) || (pid == 0 && !d.loopback) {
+            ms_log::log_and_return!(-1, "pid {} reserved on DDCI", pid);
+        }
         if !d.mapping.contains_key(&(ad, pid)) {
-            let ddci_pid = d.find_ddci_pid(pid);
+            // Loopback maps PAT to 0 so demuxN passes generated PAT; dropped at push.
+            let ddci_pid = if pid == 0 { 0 } else { d.find_ddci_pid(pid) };
             if ddci_pid < 0 {
                 ms_log::log_and_return!(
                     -1,
@@ -943,7 +1019,16 @@ impl Ddci {
             pid,
             ddci_pid
         );
-        if self.find_pid(dev_id as u16, ddci_pid as u16).is_some() {
+        // Shared ddci_pid (e.g. loopback PAT 0): drop CI entry only for the last user.
+        let still_shared = usize::try_from(dev_id)
+            .ok()
+            .and_then(|dev| self.devices.get(&dev))
+            .is_some_and(|d| {
+                d.mapping
+                    .values()
+                    .any(|u| u.ddci_pid == ddci_pid && (u.ad != ad || u.pid != pid))
+            });
+        if !still_shared && self.find_pid(dev_id as u16, ddci_pid as u16).is_some() {
             self.mark_pid_deleted(dev_id as u16, DDCI_SID, ddci_pid as u16);
         }
         if let Some(f) = m.filter_id
@@ -1106,12 +1191,14 @@ impl Ddci {
             return 0;
         };
         let dev_id = d.id;
+        let loopback = d.loopback;
         let emm = d.emm_pids.clone();
         let still_needed = |pid: u16| {
             pid == pmt.pid
                 || pid == pmt.pcr_pid
                 || pid == 1
                 || pid == 20
+                || (loopback && matches!(pid, 0 | 16))
                 || emm.contains(&(ad, pid))
                 || pmt.streams.iter().any(|s| s.pid == pid)
                 || pmt.caids.iter().any(|c| c.pid == pid)
@@ -1404,9 +1491,37 @@ impl Ddci {
             d.cat_owner = Some(ad);
         }
         let owns_cat = d.cat_owner == Some(ad);
+        let loopback = d.loopback;
         // C++ `count_new`: mappings this call creates, for the summary log.
         // `has_pid_mapping` only tells that the entry was absent entirely.
         let mut mapped = 0;
+        if loopback {
+            // Loopback maps PAT (0 -> 0, dropped at push) and NIT (16) only when flowing.
+            let nit_flowing = self
+                .devices
+                .get(&dev)
+                .is_some_and(|d| d.mapping.contains_key(&(pmt.adapter, 16)))
+                || self.adapters.get(&ad).and_then(|a| a.client_pids.get(&16)) == Some(&true);
+            for pid in [0u16, 16] {
+                if pid == 16 && !nit_flowing {
+                    continue;
+                }
+                if self
+                    .devices
+                    .get(&dev)
+                    .is_some_and(|d| !d.mapping.contains_key(&(pmt.adapter, pid)))
+                {
+                    ms_log::log!(
+                        "Mapping mandatory PID {} to PMT {} on DDCI {}",
+                        pid,
+                        pmt.id,
+                        d_id
+                    );
+                    mapped += 1;
+                }
+                self.add_pid_mapping_table(ad, pid, pmt.id, dev, true);
+            }
+        }
         // Mandatory pids on the owning adapter; some CAMs need TDT to wake up.
         if owns_cat {
             for pid in [1u16, 20] {
@@ -2098,12 +2213,17 @@ impl Ddci {
             });
         }
         let psi = self.build_psi_tail(dev, ad.id, programs);
+        let loopback = self.devices.get(&dev).is_some_and(|d| d.loopback);
         let run_bytes: usize = runs.iter().map(|&(_, l)| l).sum();
         let mut data = Vec::with_capacity(run_bytes + psi.len());
+        if loopback && !psi.is_empty() {
+            // Loopback queues fresh PSI first, then TS (ddci_push_queue, #1527).
+            data.extend_from_slice(&psi);
+        }
         for &(s, l) in &runs {
             data.extend_from_slice(&ad.buf[s..s + l]);
         }
-        if !psi.is_empty() {
+        if !loopback && !psi.is_empty() {
             data.extend_from_slice(&psi);
         }
         let now_ms = self.now_ms;
@@ -2174,7 +2294,9 @@ impl Ddci {
         if !pairs_match {
             for &(old_pid, old_dpid) in &cache.last_pairs {
                 cache.ad_dd[usize::from(old_pid)] = 0;
-                cache.dd_ad[usize::from(old_dpid)] = 0;
+                if old_dpid != 0 {
+                    cache.dd_ad[usize::from(old_dpid)] = 0;
+                }
             }
             cache.last_pairs.clear();
             for m in d.mapping.values().filter(|m| m.ad == aid && m.rewrite) {
@@ -2186,7 +2308,9 @@ impl Ddci {
                 }
                 let pid = m.pid & 0x1FFF;
                 cache.ad_dd[usize::from(pid)] = dpid;
-                cache.dd_ad[usize::from(dpid)] = pid;
+                if dpid != 0 {
+                    cache.dd_ad[usize::from(dpid)] = pid;
+                }
                 cache.last_pairs.push((pid, dpid));
             }
         }
@@ -2599,6 +2723,15 @@ impl Ddci {
         ms_log::log!("Loaded {} channels from {}", n, path.display());
         Ok(n)
     }
+}
+
+/// Highest supported Enigma2 CI slot clock in a choices file (`ddci_tsclk_pick`).
+/// Caps at `"high"` (whole-word match) because drivers reject `"extra_high"`.
+pub fn tsclk_pick(choices: &str) -> Option<&'static str> {
+    choices
+        .split_whitespace()
+        .any(|word| word == "high")
+        .then_some("high")
 }
 
 /// `count_new` in `ddci_process_pmt`: counts the mappings a call creates.

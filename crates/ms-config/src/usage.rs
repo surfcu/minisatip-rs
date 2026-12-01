@@ -292,6 +292,8 @@ Help
 
 * --hw-descrambler: Enable hardware descrambler (Enigma2 CA ioctl). Disabled by default
 
+* --enigma-ddci: Enable the enigma DVR loopback on any model. Disabled by default
+
 * -3 --ca-pin mapping_string: set the pin for CIs
 	* The format is: ADAPTER1:PIN,ADAPTER2-ADAPTER4:PIN
 	* eg: 0:1234,2-3:4567

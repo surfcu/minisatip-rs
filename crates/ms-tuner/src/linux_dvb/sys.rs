@@ -173,6 +173,76 @@ fn accessible(path: &str, mode: libc::c_int) -> bool {
     unsafe { libc::access(c_path.as_ptr(), mode) == 0 }
 }
 
+/// Returns true when `path` is readable (`access(path, R_OK) == 0`).
+pub fn accessible_r(path: &str) -> bool {
+    accessible(path, libc::R_OK)
+}
+
+/// Returns true when `path` is readable and writable (`access(path, R_OK | W_OK) == 0`).
+pub fn accessible_rw(path: &str) -> bool {
+    accessible(path, libc::R_OK | libc::W_OK)
+}
+
+/// `DMX_SET_BUFFER_SIZE` on an open demux fd.
+pub fn dmx_set_buffer_size(fd: i32, size: i32) -> io::Result<()> {
+    ioctl_arg(fd, NATIVE_IOCTLS.dmx_set_buffer_size, size as libc::c_ulong)
+}
+
+/// `DMX_SET_SOURCE` on an open demux fd.
+pub fn dmx_set_source(fd: i32, source: i32) -> io::Result<()> {
+    let mut value = source;
+    ioctl_ptr(fd, NATIVE_IOCTLS.dmx_set_source, &mut value)
+}
+
+/// `DMX_SET_PES_FILTER` with `DMX_OUT_TSDEMUX_TAP` and `DMX_IMMEDIATE_START`.
+pub fn dmx_set_pes_filter_tap(fd: i32, pid: u16) -> io::Result<()> {
+    let mut filter = PesFilterRaw {
+        pid,
+        input: DMX_IN_FRONTEND,
+        output: PesOutput::TsDemuxTap as i32,
+        pes_type: DMX_PES_OTHER,
+        flags: DMX_IMMEDIATE_START,
+    };
+    ioctl_ptr(fd, NATIVE_IOCTLS.dmx_set_pes_filter, &mut filter)
+}
+
+/// `DMX_ADD_PID` on an open shared demux fd.
+pub fn dmx_add_pid(fd: i32, pid: u16) -> io::Result<()> {
+    let mut value = pid;
+    ioctl_ptr(fd, NATIVE_IOCTLS.dmx_add_pid, &mut value)
+}
+
+/// `DMX_REMOVE_PID` on an open shared demux fd.
+pub fn dmx_remove_pid(fd: i32, pid: u16) -> io::Result<()> {
+    let mut value = pid;
+    ioctl_ptr(fd, NATIVE_IOCTLS.dmx_remove_pid, &mut value)
+}
+
+/// `DMX_STOP` on an open demux fd.
+pub fn dmx_stop(fd: i32) -> io::Result<()> {
+    ioctl_arg(fd, NATIVE_IOCTLS.dmx_stop, 0)
+}
+
+/// Enigma2 BCM playpump prime (`ioctl(dvr_fd, 0, 0)`).
+pub fn dvr_prime_ioctl(fd: i32) -> io::Result<()> {
+    ioctl_arg(fd, 0, 0)
+}
+
+/// `VIDEO_FREEZE` on `/dev/dvb/adapterN/video0`.
+pub fn video_freeze(fd: i32) -> io::Result<()> {
+    ioctl_arg(fd, NATIVE_IOCTLS.video_freeze, 0)
+}
+
+/// `VIDEO_CONTINUE` on `/dev/dvb/adapterN/video0`.
+pub fn video_continue(fd: i32) -> io::Result<()> {
+    ioctl_arg(fd, NATIVE_IOCTLS.video_continue, 0)
+}
+
+/// `VIDEO_FAST_FORWARD` on `/dev/dvb/adapterN/video0`.
+pub fn video_fast_forward(fd: i32, speed: i32) -> io::Result<()> {
+    ioctl_arg(fd, NATIVE_IOCTLS.video_fast_forward, speed as libc::c_ulong)
+}
+
 /// Real `/dev/dvb` tree used by `find_dvb_adapter`.
 pub struct LinuxDeviceTree;
 

@@ -28,6 +28,11 @@ impl Fifo {
         self.data.len()
     }
 
+    /// Resets the write cursor (`fifo_reset`), discarding buffered output on tune shed.
+    pub fn reset(&mut self) {
+        self.write_index = 0;
+    }
+
     /// The backing ring buffer (`d->fifo.data`), for the debug packet dumps.
     pub fn raw_data(&self) -> &[u8] {
         &self.data

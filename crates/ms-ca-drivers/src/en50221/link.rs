@@ -1,5 +1,6 @@
 //! The CI device under the host stack: byte I/O plus the slot reset/info ioctls.
 
+use super::device::CaMode;
 use std::io;
 
 /// `CA_CI_LINK` from `linux/dvb/ca.h`: a link-layer (TPDU) interface.
@@ -120,6 +121,10 @@ pub struct AdapterInfo {
     /// Physical adapter and CA device number (`ad->pa`, `ad->fn`).
     pub pa: u32,
     pub fe: u32,
+    /// True for an Enigma2 DVR loopback DDCI adapter (`--enigma-ddci`).
+    pub loopback: bool,
+    /// Claimed `/dev/ciN` slot for an Enigma2 loopback adapter.
+    pub ci_slot: Option<u32>,
 }
 
 impl AdapterInfo {
@@ -130,14 +135,58 @@ impl AdapterInfo {
             kind: AdapterKind::Dvb,
             pa,
             fe,
+            loopback: false,
+            ci_slot: None,
         }
+    }
+
+    pub fn ci(id: i32, pa: u32, fe: u32) -> Self {
+        Self {
+            id,
+            enabled: true,
+            kind: AdapterKind::Ci,
+            pa,
+            fe,
+            loopback: false,
+            ci_slot: None,
+        }
+    }
+
+    pub fn enigma_loopback(id: i32, pa: u32, fe: u32, ci_slot: Option<u32>) -> Self {
+        Self {
+            id,
+            enabled: true,
+            kind: AdapterKind::Ci,
+            pa,
+            fe,
+            loopback: true,
+            ci_slot,
+        }
+    }
+
+    /// `ca_mode_for_adapter` (ca.cpp:1203): resolves CI ownership mode.
+    pub const fn ca_mode(&self, enigma: bool) -> CaMode {
+        if enigma && self.loopback {
+            return CaMode::EnigmaDdci;
+        }
+        if matches!(self.kind, AdapterKind::Ci) {
+            return CaMode::Ddci;
+        }
+        if enigma && matches!(self.kind, AdapterKind::Dvb) {
+            return CaMode::Enigma;
+        }
+        CaMode::Dvb
     }
 
     /// The device `dvbca_init_dev` opens.
     pub fn ca_path(&self, enigma: bool) -> String {
-        match enigma {
-            true => format!("/dev/ci{}", self.id),
-            false => format!("/dev/dvb/adapter{}/ca{}", self.pa, self.fe),
+        match self.ca_mode(enigma) {
+            CaMode::EnigmaDdci => match self.ci_slot {
+                Some(slot) => format!("/dev/ci{slot}"),
+                None => format!("/dev/ci{}", self.id),
+            },
+            CaMode::Enigma => format!("/dev/ci{}", self.id),
+            CaMode::Dvb | CaMode::Ddci => format!("/dev/dvb/adapter{}/ca{}", self.pa, self.fe),
         }
     }
 }

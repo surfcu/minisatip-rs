@@ -276,9 +276,13 @@ Each milestone lists exit criteria. Tick only when all criteria hold.
   ignore transponder PID 0/17 mappings (avoiding the `dd_ad[0] = 17` reverse-table
   overwrite and CI-side PID 0 teardown traps)
 - [x] Upstream #1558 (`4b6f0ba`/`88bf2fe`): late-CW / scrambled-burst margin diagnostics (`DEV-163`)
-- [ ] Upstream #1527 (`b78943f`): `enigma-ddci` MTD DVR loopback over `/dev/ciN` on 4K
-  Enigma2 receivers (port or record as out-of-scope deviation; also sync #1548
-  `key_ecmpids` when bumping the C++ harness baseline)
+- [x] Upstream #1527 (`b78943f`): `enigma-ddci` MTD DVR loopback over `/dev/ciN` on 4K
+  Enigma2 receivers (`rs/enigma-ddci`, `DEV-306`, opt-in `--enigma-ddci`: frontend-less
+  `demuxN`/`dvrN` discovery for up to 2 CI slots, `CaMode::{Dvb, Ddci, Enigma, EnigmaDdci}`
+  slot ownership & no-routing isolation, `EnigmaDdciReader` shared-demux PID sequencing +
+  idle→active `output_shed`, playpump priming/`tsclk`/`PVR` routing/`video0` unpause, PSI-first
+  ~2 MB drop-newest loopback writer with `100 µs` `EAGAIN` retry and stall micro-kick; also sync
+  #1548 `key_ecmpids` when bumping the C++ harness baseline)
 - [x] Multi-model code review fixes — Rust port bugs (`V-01`–`V-14`, verified 2026-11-19):
   - [x] `V-01` (`crates/ms-ca-drivers/src/en50221/sys.rs:9-12, 121-137`): derive `CA_RESET` and
     `CA_GET_SLOT_INFO` from `ms_tuner::linux_dvb::NATIVE` instead of hardcoded `asm-generic`
@@ -471,12 +475,13 @@ Unvalidated rows must be called out in release notes.
 
 - **Current milestone:** M9 (parity hardening). M0–M8 items are in place; the open exit
   criteria are listed below.
-- **Deployed (2026-10-24, updated 2026-12-01):** minisatip-rs replaces the C++ build on both boxes.
-  - The main box (8 DVB-S2 tuners, DuoFlex CI) is live-running `rs/ddci-idle-edge-writer`
-    (`aebb474`, `DEV-304`, with `2c7ccbd` kept for rollback); the enigma2 box (armv7, `-E` and
-    `diag-log`, no CAM on that box) runs `main` (`2c7ccbd`) with all M9 parity/review fixes below.
+- **Deployed (2026-10-24, updated 2026-12-02):** minisatip-rs replaces the C++ build on both boxes.
+  - Both boxes are live-running `rs/dataplane-cpu-opt` (`f74d980`, `diag-log`, combining `aebb474`
+    `DEV-304` + `DEV-305` + hot-path CPU optimizations): main box (`x86_64`, `2.24 MiB`, rollback
+    `aebb474` / `2c7ccbd`) and enigma2 box (`armv7`, `1.96 MiB`, `-E`, no CAM, rollback
+    `2c7ccbd`).
   - Logs from both boxes and tvheadend go to a central Loki/Grafana host.
-- **Last session (2026-12-01/02, post-soak audit, GPL 2.0 switch, `#36` Phase C, `#1558`, `DEV-303`–`DEV-305`, M9 benchmarks, data-plane CPU opt):** local branch stack through `rs/dataplane-cpu-opt` (stacked on `main` `2c7ccbd`):
+- **Last session (2026-12-01/02, post-soak audit, GPL 2.0 switch, `#36` Phase C, `#1558`, `DEV-303`–`DEV-306`, M9 benchmarks, data-plane CPU opt, `#1527`):** local branch stack through `rs/enigma-ddci` (stacked on `main` `2c7ccbd`):
   - Audited and marked the M9 7-day standard-mix soak complete on `main` (`2c7ccbd`, 7.89 wall days
     across both boxes; 0 panics, 0 software restarts, 0 `minisatip-rs` error/warn lines, 0/72,386
     leaked idle PIDs/FDs, 0 `#63` CAM locks, 0/64,952 zero-EMM windows; see "Soak").
@@ -550,6 +555,17 @@ Unvalidated rows must be called out in release notes.
     total CPU dropped **`16.09% → 4.23%`** (`−73.7%` / `3.80×`; `AD` `6.36% → 1.14%` &
     `4.79% → 1.08%`, `AD8` `3.20% → 0.37%` = `8.65×`, `CI_wr_8` `0.28%`), `0` scrambled / `0` CC
     errors across `1.14 M` ES packets (`0.000` steady `decerr`), and 25/25 `ms-harness` parity.
+    Deployed `f74d980` (`diag-log`) live to both boxes.
+  - Ported upstream `#1527` (`b78943f`, `--enigma-ddci`, `rs/enigma-ddci`, `DEV-306`): added
+    `--enigma-ddci` CLI flag (`ms-config`), arch-portable Linux DVB `VIDEO_*` + shared-demux
+    ioctl wrappers (`ms-tuner`), `CaMode::{Dvb, Ddci, Enigma, EnigmaDdci}` and loopback CI slot
+    ownership (`ms-ca-drivers/en50221`, `dvbca.rs`), loopback PAT/NIT mapping + PSI-first writes
+    + `tsclk_pick` (`ms-ca-drivers/ddci`), loopback push mode in `CiWriterTask` (~2 MB 188-aligned
+    drop-newest ring, zero null tail, `100 µs` `EAGAIN` retry, stall micro-kick), and
+    `crates/minisatip/src/enigma_ddci.rs` (frontend-less `demuxN`/`dvrN` discovery, playpump
+    prime/`tsclk`/`PVR` routing/`video0` unpause, `EnigmaDdciReader` shared-demux PID filtering
+    and idle→active `output_shed`). Verified with 9 new unit tests, full workspace tests, clippy
+    (default + `diag-log`), musl cross-checks (`x86_64`/`armv7`/`aarch64`), and 25/25 `ms-harness`.
 - **Prior session (2026-11-23/24, pre-soak M10 batch):** merged to `main` (`2c7ccbd`) and deployed:
   - `V-01`–`V-14` Rust port fixes (mipsel `CA_RESET`/`CA_GET_SLOT_INFO` ioctls, SRT lock order,
     non-destructive PMT parse order, `-e`-disabled slot preservation, bounded `satipc` RTSP/TCP
@@ -708,10 +724,10 @@ Unvalidated rows must be called out in release notes.
   path already matched C++); CI checks it without linking. Netceiver is parked
   (§3): the binary is built without it, so `-n` is unknown as in C++.
 - **Next:**
-  - Decide on M10 `#1527` (`enigma-ddci`) and optionally deploy `rs/dataplane-cpu-opt`
-    (combining `aebb474` + `DEV-305` + hot-path CPU optimizations) across both boxes.
-  - Second CI (adapter 9) once a CAM is in; test the enigma2 CI routing once a CAM
-    is in that box.
+  - Merge the verified local M9/M10 branch stack onto `main` (cleaning historical private strings
+    from `06d7908` before any push).
+  - Second CI (adapter 9) once a CAM is in; test the enigma2 CI routing / `--enigma-ddci` once a
+    CAM is in an enigma2 box.
 - **Blockers:** no SAT>IP server (M8 exit).
 - **CI+ (2026-10-24):** content control runs behind the `ci-plus` feature: a slot
   keeps CI+ when `{cert_dir}/root.pem` exists and `-C` was not given, and CI+ keys
@@ -911,5 +927,5 @@ Unvalidated rows must be called out in release notes.
   CAM blocked after a CAM MMI error message until restart (#63), in CI+ and in plain CI,
   with C++ as well as minisatip-rs; `--cam-recovery` (#80, a CAPMT re-send since #88, plus
   the per-service re-join of #94) is the plain-CI recovery under test. Upstream: the DDCI
-  EMM fix catalinii/minisatip#1555 merged (`3b40870` / `v2.0.188`); #1565 and #1558 are ported in
-  minisatip-rs; #1527 is queued for M10.
+  EMM fix catalinii/minisatip#1555 merged (`3b40870` / `v2.0.188`); #1565, #1558, and #1527 are
+  ported in minisatip-rs.
