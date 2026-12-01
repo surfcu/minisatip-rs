@@ -211,7 +211,7 @@ Each milestone lists exit criteria. Tick only when all criteria hold.
 
 ### M9 — Parity hardening
 - [ ] All C++ tests ported and passing; full harness suite clean
-- [ ] Soak test on the box: 7 days as tvheadend backend, no regressions
+- [x] Soak test on the box: 7 days as tvheadend backend, no regressions (passed 2026-11-24 to 2026-12-01 on `main` `2c7ccbd`; see "Soak")
 - [ ] Memory/CPU/binary size comparison vs C++ documented
 - [ ] Decrypt-error comparison vs C++ on the main box (`scripts/decerr.py`, docs/logging-setup.md); tool in place, run pending
 - [x] `-k` (`emulate_pids_all`) and the enigma2 path: pids=all emulation (#45), demux
@@ -453,11 +453,20 @@ Unvalidated rows must be called out in release notes.
 
 - **Current milestone:** M9 (parity hardening). M0–M8 items are in place; the open exit
   criteria are listed below.
-- **Deployed (2026-10-24, updated 2026-11-23):** minisatip-rs replaces the C++ build on both boxes.
+- **Deployed (2026-10-24, updated 2026-11-24):** minisatip-rs replaces the C++ build on both boxes.
   - Both the main box (8 DVB-S2 tuners, DuoFlex CI) and the enigma2 box (armv7, `-E` and
-    `diag-log`, no CAM on that box) run `main` with all M9 parity/review fixes below.
+    `diag-log`, no CAM on that box) run `main` (`2c7ccbd`) with all M9 parity/review fixes below.
   - Logs from both boxes and tvheadend go to a central Loki/Grafana host.
-- **Last session (2026-11-23, pre-soak M10 batch):** implemented on `rs/pre-soak-m10-fixes`:
+- **Last session (2026-12-01, post-soak audit & GPL 2.0 license switch):** on `docs/soak-complete-and-license`:
+  - Audited and marked the M9 7-day standard-mix soak complete on `main` (`2c7ccbd`, 7.89 wall days
+    across both boxes; 0 panics, 0 software restarts, 0 `minisatip-rs` error/warn lines, 0/72,386
+    leaked idle PIDs/FDs, 0 `#63` CAM locks, 0/64,952 zero-EMM windows; see "Soak").
+  - Completed the post-soak GPL 2.0 license switch: updated `[workspace.package].license` in
+    `Cargo.toml` and `fuzz/Cargo.toml` to `"GPL-2.0-or-later"` (matching upstream
+    `src/minisatip.cpp:6-7` and staying compatible with optional `ci-plus` OpenSSL 3.x / Apache-2.0
+    builds; `LICENSE` already holds the GNU GPL v2 text from `9a29ea2`), added `## License` and
+    updated `## Status` in `README.md`.
+- **Prior session (2026-11-23/24, pre-soak M10 batch):** merged to `main` (`2c7ccbd`) and deployed:
   - `V-01`–`V-14` Rust port fixes (mipsel `CA_RESET`/`CA_GET_SLOT_INFO` ioctls, SRT lock order,
     non-destructive PMT parse order, `-e`-disabled slot preservation, bounded `satipc` RTSP/TCP
     backpressure, cached `SetThreshold` + exempt commands, persistent `tbw` + `u32` wrap/fold,
@@ -467,12 +476,13 @@ Unvalidated rows must be called out in release notes.
   - Production `LOW` hardening (`satipc` BE RTCP SR & `pol=none`, `satip.rs` merge validation,
     fallible `satip-xml`/`ssdp` threads, `detach_stream_conns` & `Inbound::Closed`, DDCI
     `programs.del` & unlocked `channels` pruning, `ca.rs` `u128` handle mask, flag-checked
-    `forget_stale_filters` & non-blocking `Dvbapi::flush`, CI+ RNG/`encode_len`/`MAX_PAIRS`,
-    fallible `Csa`, `AdapterHandle::recv_event_timeout` & `keep_reading` gates, bounded replay
-    scan, `diag::stop` resets).
+    `forget_stale_filters` & non-blocking `Dvbapi::flush` with immediate `close_requested()`
+    check, CI+ RNG/`encode_len`/`MAX_PAIRS`, fallible `Csa`, `AdapterHandle::recv_event_timeout`
+    & `keep_reading` gates, bounded single-PID PCR replay scan, `diag::stop` resets).
   - DDCI mandatory `PID 1`/`20` single-owner handover + `#1565` `PID 0`/`17`/`18` reservation (`DEV-297`),
-    explicit `read_index_init` tracking (`U-06`/`DEV-298`), and inherited C++ `28dfd78` fixes
-    `U-01`–`U-05` & `U-07`–`U-09` (`DEV-299`–`DEV-301`).
+    explicit `read_index_init` tracking (`U-06`/`DEV-298`), inherited C++ `28dfd78` fixes
+    `U-01`–`U-05` & `U-07`–`U-09` (`DEV-299`–`DEV-300`), and pre-soak hardening `DEV-301`
+    (verified by Opus pre-soak audit `PASS WITH MINOR NOTES` + follow-up fixes).
 - **Prior session (2026-11-17):** merged:
   - DDCI synthetic `PID 18` EIT `start_time` encoded directly in EN 300 468 UTC 4-bit BCD
     (`DEV-293`), eliminating local-timezone forward shift and invalid raw-binary BCD nibbles.
@@ -605,29 +615,21 @@ Unvalidated rows must be called out in release notes.
     timer, as `sockets_timeout`, ca.cpp:3829). The real CAM works through the CI path.
   - M8: satipc against a real SAT>IP server. SAT>IP client adapters report `ad_type` 2
     (`ADAPTER_SATIP`, DEV-053), so the status page scales their SNR as C++ does.
-  - M9: `test_utils.cpp` ported (9 of 12 tests, DEV-282); fresh 7-day standard-mix soak restarted
-    2026-11-17 on consolidated `main` (see "Soak"); resource comparison and `scripts/decerr.py`
-    bitrate-weighted decrypt-error comparison.
+  - M9: `test_utils.cpp` ported (9 of 12 tests, DEV-282); 7-day standard-mix soak passed
+    2026-11-24 to 2026-12-01 on `main` (`2c7ccbd`, see "Soak"); C++ vs Rust resource comparison
+    (Rust soak baseline recorded) and `scripts/decerr.py` bitrate-weighted decrypt-error comparison.
 - **Binary features (rs/binary-features):** `dvbcsa-icam` exposes iCAM CSA (the CW
   path already matched C++); CI checks it without linking. Netceiver is parked
   (§3): the binary is built without it, so `-n` is unknown as in C++.
 - **Next:**
-  - Finish the fresh 7-day standard-mix soak started 2026-11-17 on consolidated `main`.
-  - #63 / #94 / #107: watch `--cam-recovery` (CAPMT re-send on MMI lock, silent per-service
-    re-join, `cam_single_stuck` and balanced `cam_stuck` input-gated alerts), `--cam-ecm-trace`,
-    `--ddci-capture` and `--cam-menu-snapshot` during the 7-day soak.
   - C++ vs Rust decrypt-error comparison weighted by bitrate (`scripts/decerr.py`) and resource
-    comparison.
+    comparison (Rust soak metrics captured; C++ baseline pending).
+  - Remaining Harness & FakeCAM `LOW` hygiene batch and full test/harness gate.
   - CA scenarios in the harness (#36).
   - Second CI (adapter 9) once a CAM is in; test the enigma2 CI routing once a CAM
     is in that box.
-  - Post-soak license switch to GPL 2.0: replace `LICENSE` with the GNU GPL v2 text (matching
-    upstream `COPYING`), update `[workspace.package].license` in `Cargo.toml` (all workspace
-    crates inherit `license.workspace = true`) from `"GPL-3.0-only"` to `"GPL-2.0-or-later"`
-    (matching upstream `src/minisatip.cpp:6-7` "version 2 ... or any later version" and keeping
-    optional `ci-plus` OpenSSL 3.x / Apache-2.0 builds license-compatible) or `"GPL-2.0-only"`
-    (with an OpenSSL linking exception if `ci-plus` binaries are distributed), and align
-    `README.md` and GitHub repo metadata.
+  - M10 follow-ups: upstream `#1558` late-CW diagnostics, `#1527` `enigma-ddci` decision, Step 3
+    `--cam-recovery` `CA_RESET` escalation, and DDCI idle-edge writer evaluation.
 - **Blockers:** no SAT>IP server (M8 exit).
 - **CI+ (2026-10-24):** content control runs behind the `ci-plus` feature: a slot
   keeps CI+ when `{cert_dir}/root.pem` exists and `-C` was not given, and CI+ keys
@@ -655,6 +657,48 @@ Unvalidated rows must be called out in release notes.
     watchdog resetting the two empty CI slots as in C++ (ca.cpp:3679-3693), plus 60
     heartbeats and the stream events. The -F file reached 2.2 MB, so it did not
     rotate.
+- **Soak (M9), 2026-11-24 00:45:56 +03 to 2026-12-01 22:08:01 +03 — PASSED (`main` `2c7ccbd`, 7.89 wall days / 189.47 h; supersedes the interrupted `2026-11-17` `main108` soak):**
+  Both boxes ran static musl `--features diag-log` release binaries built from `main` `2c7ccbd`
+  (Batch 1 + Batch 2 pre-soak fixes, `DEV-297`–`DEV-301`), with remote log sink connected to
+  the central logging host:
+  - Main box (`x86_64`, `2,086,264` bytes vs C++ `7.2 MB`, sha256 `9bcdbbbc`, compile time
+    `Nov 24 2026 00:39:51 +03`, `/usr/local/bin/minisatip-rs.2c7ccbd`, plain CI with `--ddci-capture`,
+    `--cam-recovery 10`, `--cam-recovery-no-zap-guard`, `--cam-ecm-trace`, `--cam-menu`,
+    `--cam-menu-snapshot`), started `00:42:29 +03` (CA 8 `Irdeto Access` ready `00:42:39 +03`;
+    rollback `/usr/local/bin/minisatip-rs.main108`).
+  - Enigma2 box (`armv7`, `1,768,556` bytes vs C++ `11.7 MB`, sha256 `28d21b99`, compile time
+    `Nov 23 2026 21:40:47 +01`, `/usr/bin/minisatip-rs`), started `00:44:45 +03` (`22:44:45 +01`;
+    rollback `/usr/bin/minisatip-rs.pre-2c7ccbd`).
+  - `loadgen.service` (`seed 20261025`) started `00:45:56 +03`. All three hosts suffered a ~5-minute
+    power outage on `2026-11-25 06:31:16 -> 06:36:04 +03` (29h 49m pre-outage + 6d 15h 32m unbroken
+    post-outage uptime at audit time; counted complete by the user).
+  - **Stability & leaks:** 0 panics, 0 software restarts, 0 `critical` logs, 0 `sink_dropped` /
+    `dropped N lines`, 0 heartbeat gaps > 125 s outside the power outage (`11,361` main-box / `11,363`
+    enigma2 heartbeats), 0 `minisatip-rs` error/warn/timeout/overflow log lines on either box,
+    0/72,386 non-empty `idle_pids (idle)` checks (zero leaked PIDs or demux FDs), 0
+    `ddci_fifo_overflow`, 0 `send_drops`.
+  - **Resources:** enigma2 box flat `11.4 MB` RSS (`VmHWM 11.7 MB`, `10–13` threads, `5.65%` of 1 ARM
+    core); main box bounded within `--ddci-capture` ring limits (`p50 219 MB`, `VmHWM 549 MB`, idle
+    `132.8 MB` on day 8, `19–22` threads, `8.77%` of 1 vCPU with verbose `-l general,pmt,ca,ddci`
+    and capture active; tuner temp 29–55 °C, p50 52 °C).
+  - **CA / DDCI / EMM:** 0 `#63` CAM lock episodes, 0 `cam_recovery` / `cam_single_stuck` /
+    `cam_stuck` / CAM `reset` / CAPMT `retry` events (`546` CAPMTs: `273` join, `247` leave, `26`
+    skipped). `DEV-297` mandatory `PID 1`/`20` single-owner handover fired 23+ times cleanly with
+    `0 / 64,952` zero-EMM 10 s windows (`25.4M` ECM / `268.4M` EMM packets). All 6 mid-soak
+    unsolicited `cam_menu` triggers (`5` `--ddci-capture` dumps, 0 drops) were broadcaster
+    Bmail/OSD promo notices with `--cam-menu-snapshot` confirming card inserted and
+    `Key Status: OK`. Steady-state `ci_decrypt` (`> 25 s` after CAPMT change): `0.104%` (`104,493 /
+    100.53M` packets across `1,357` windows).
+  - **Loadgen end-to-end:** `1,018/1,018` scenarios (`362` zap, `282` rejoin, `191` spread, `183`
+    parallel) and `728` completed streams (`435.9` stream-hours, `207.1 GiB`): Enigma2 FTA `323/323`
+    (0 fails, `ttfp_ms` p50 `254`), Main FTA `193/193` (0 fails, `ttfp_ms` p50 `225`; Nov 29/30 CC
+    bursts traced to satellite RF fades with frontend `ber` `1 -> 2601`), Main Scrambled `210/212`
+    (`clear_ms` p50 `1,160 ms`, p95 `1,726 ms`, `ttfp_ms` p50 `359 ms`). The 2 failures on one
+    scrambled service were a post-boot tvheadend EPG preemption 11 s after power recovery
+    (`fail:stream_ended`, already cleared at `2,639 ms`) and one `20 s` `fail:not_clear`
+    (`2026-11-27 19:56`) where audio+PSI returned clear (`416 kbps`, `ci_decrypt` `205 -> 17 -> 0`)
+    without video (broadcaster hiatus or one-off CAM PID-filter miss; another scrambled service
+    cleared in 1 s on the same slot 32 s later, and the same service succeeded on `25/27` other runs).
 - **Soak (M9), 2026-11-11 02:20:36 +03 to 2026-11-17 (superseded by consolidated 2026-11-17 release):**
   The main box ran `main` `3c5ad09` (#105–#107; x86_64 musl with `diag-log`, sha256 `42397d49`)
   from 2026-11-11 01:39:15 +03 (patched on 2026-11-14 with `DEV-293` UTC BCD EIT `start_time`), and

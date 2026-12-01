@@ -10,8 +10,11 @@ The architecture, milestones and conventions are in [PLAN.md](PLAN.md).
 ## Status
 
 **Pre-release, M9 (parity hardening).** All modules of the C++ reference are
-ported. The binary runs as a tvheadend SAT>IP backend on real hardware, but it
-has not yet passed the 7-day soak test, so it is not a recommended replacement yet.
+ported. The binary runs as a daily-driver tvheadend SAT>IP backend on real
+hardware and passed its 7-day standard-mix soak test (`main` `2c7ccbd`,
+2026-11-24 to 2026-12-01, both `x86_64` and `armv7` Enigma2 boxes); M9 exit
+remains gated on the C++ vs Rust decrypt-error/resource comparison and
+remaining CA harness scenarios.
 
 - Upstream baseline: `catalinii/minisatip` `28dfd78`.
 - The C++ test suites are ported; `test_utils.cpp` 9 of its 12 tests (DEV-282).
