@@ -1101,3 +1101,111 @@ fn cw_with_iv_decrypts_aes_cbc_and_is_redacted() {
     assert!(!line.contains("AB"), "no key bytes: {line}");
     assert!(!line.contains("CD"), "no IV bytes: {line}");
 }
+
+// Ported from tests/test_pmt.cpp:3844
+#[test]
+fn test_late_cw_counters() {
+    let lines = crate::test_log::captured_lines();
+    let mut d = aes_descrambler(0, &[0x101]);
+    d.set_service_name(0, "LateCwTest".to_owned());
+    assert_eq!(d.undecrypted_state(0), Some((None, 0)));
+
+    let (c0, s0) = scrambled_aes(0x101, true, 0, CW0, 0);
+    let mut batch1 = [s0; 3].concat();
+    d.decrypt_stream(&mut batch1, NOW);
+    assert_eq!(d.undecrypted_state(0), Some((Some(NOW), 3)));
+
+    let mut batch2 = [s0; 2].concat();
+    d.decrypt_stream(&mut batch2, NOW + 20);
+    assert_eq!(d.undecrypted_state(0), Some((Some(NOW), 5)));
+
+    let slot = send(&mut d, 0, CwAlgo::Aes128Ecb, 0, &aes_key(CW0), NOW + 150);
+    let mut batch3 = [s0; 2].concat();
+    d.decrypt_stream(&mut batch3, NOW + 150);
+    assert_clear(&batch3, &[c0, c0]);
+    assert_eq!(d.slot_set_time(slot), Some(NOW + 150));
+    assert_eq!(d.undecrypted_state(0), Some((None, 0)));
+
+    let expected =
+        "PMT 0 (LateCwTest): first CW for parity 0 after 150 ms, 5 packets not decrypted";
+    assert!(
+        lines.lock().unwrap().iter().any(|l| l.contains(expected)),
+        "missing first-CW log: {expected}"
+    );
+
+    let (_, s1) = scrambled_aes(0x101, true, 1, CW0, 1);
+    let mut odd = s1.to_vec();
+    d.decrypt_stream(&mut odd, NOW + 200);
+    assert_eq!(d.undecrypted_state(0), Some((Some(NOW + 200), 1)));
+    d.reset_stamps(0);
+    assert_eq!(d.undecrypted_state(0), Some((None, 0)));
+    assert_eq!(d.stats(0).unwrap().last_decrypt_ok, 0);
+}
+
+#[test]
+fn late_cw_after_verified_decrypt_and_pre_switch_lead_margin() {
+    let lines = crate::test_log::captured_lines();
+    let cw1 = [0x77, 0xC1, 0x1F, 0x57, 0x96, 0xFB, 0xC3, 0x54];
+    let cw2 = [0x12, 0x34, 0x56, 0x78, 0x9A, 0xBC, 0xDE, 0xF0];
+    let mut d = aes_descrambler(0, &[0x101]);
+    d.set_service_name(0, "MarginTest".to_owned());
+
+    // First parity decrypts cleanly with a pre-loaded CW (no late-CW message).
+    let (c0, s0) = scrambled_aes(0x101, true, 0, CW0, 0);
+    let slot0 = send(&mut d, 0, CwAlgo::Aes128Ecb, 0, &aes_key(CW0), 1_000);
+    let mut buf = s0.to_vec();
+    d.decrypt_stream(&mut buf, 1_000);
+    assert_clear(&buf, &[c0]);
+    assert_eq!(d.slot_set_time(slot0), Some(1_000));
+
+    // Switch to parity 1 before its CW arrives -> late-CW log on arrival.
+    let (c1, s1) = scrambled_aes(0x101, true, 1, cw1, 1);
+    let mut late = [s1; 2].concat();
+    d.decrypt_stream(&mut late, 2_000);
+    assert_eq!(d.undecrypted_state(0), Some((Some(2_000), 2)));
+
+    send(&mut d, 0, CwAlgo::Aes128Ecb, 1, &aes_key(cw1), 2_080);
+    let mut ok1 = s1.to_vec();
+    d.decrypt_stream(&mut ok1, 2_080);
+    assert_clear(&ok1, &[c1]);
+    assert_eq!(d.undecrypted_state(0), Some((None, 0)));
+
+    // Pre-deliver an unused CW for parity 0; old slot0 (set_time != 0) must be ignored.
+    let next0 = send(&mut d, 0, CwAlgo::Aes128Ecb, 0, &aes_key(cw2), 2_500);
+    let (c2, s2) = scrambled_aes(0x101, true, 2, cw2, 0);
+    let mut sw = s2.to_vec();
+    d.decrypt_stream(&mut sw, 2_800);
+    assert_clear(&sw, &[c2]);
+
+    let captured = lines.lock().unwrap();
+    let late_line = "PMT 0 (MarginTest): CW for parity 1 late by 80 ms, 2 packets not decrypted";
+    let margin_line =
+        format!("PMT 0 (MarginTest): CW {next0} for parity 0 ready 300 ms before switch");
+    assert!(
+        captured.iter().any(|l| l.contains(late_line)),
+        "missing late-CW line: {late_line}"
+    );
+    assert!(
+        captured.iter().any(|l| l.contains(&margin_line)),
+        "missing pre-switch margin line: {margin_line}"
+    );
+}
+
+#[test]
+fn hardware_cam_path_without_send_cw_stays_silent() {
+    let lines = crate::test_log::captured_lines();
+    let mut d = aes_descrambler(0, &[0x101]);
+    d.set_service_name(0, "HwCamSilent".to_owned());
+    let (_, s0) = scrambled_aes(0x101, true, 0, CW0, 0);
+    let mut buf = [s0; 4].concat();
+    d.decrypt_stream(&mut buf, NOW);
+    assert_eq!(d.undecrypted_state(0), Some((Some(NOW), 4)));
+    assert!(
+        !lines
+            .lock()
+            .unwrap()
+            .iter()
+            .any(|l| l.contains("HwCamSilent")),
+        "unkeyed path must not emit late-CW logs"
+    );
+}

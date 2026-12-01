@@ -50,10 +50,18 @@ const DVBAPI_MAX_TX_BUF: usize = 256 * 1024;
 /// PID that requests the whole transport stream.
 const PID_ALL: i32 = 8192;
 
+/// Last synced service state pushed to an adapter's descrambler.
+struct AdapterService {
+    generation: u64,
+    start_count: u64,
+    pids: Vec<u16>,
+    name: String,
+}
+
 /// CA state of one adapter as last pushed to its data plane.
 struct AdapterCa {
     descrambler: Sender<DescramblerCommand>,
-    services: BTreeMap<usize, (u64, Vec<u16>)>,
+    services: BTreeMap<usize, AdapterService>,
     ca_active: bool,
     pids_all: bool,
     stats: DescramblerStats,
@@ -1156,7 +1164,7 @@ impl CaRuntime {
                 let generations = ca
                     .services
                     .iter()
-                    .map(|(&id, &(generation, _))| (id, generation))
+                    .map(|(&id, svc)| (id, svc.generation))
                     .collect();
                 let (tx, rx) = mpsc::channel();
                 if ca.descrambler.send(DescramblerCommand::Query(tx)).is_ok() {
@@ -1173,7 +1181,7 @@ impl CaRuntime {
                 let generations = ca
                     .services
                     .iter()
-                    .map(|(&id, &(generation, _))| (id, generation))
+                    .map(|(&id, svc)| (id, svc.generation))
                     .collect();
                 let (tx, rx) = mpsc::channel();
                 if ca.descrambler.send(DescramblerCommand::Query(tx)).is_ok() {
@@ -1606,7 +1614,7 @@ impl CaRuntime {
         let Some(ca) = self.adapters.get_mut(&aid) else {
             return;
         };
-        let mut wanted: BTreeMap<usize, (u64, Vec<u16>)> = BTreeMap::new();
+        let mut wanted: BTreeMap<usize, AdapterService> = BTreeMap::new();
         let mut pids_all = false;
         let mut ca_active = false;
         let mut pid_table: Vec<AdapterPid> = Vec::new();
@@ -1637,8 +1645,13 @@ impl CaRuntime {
                 {
                     wanted
                         .entry(entry.pmt as usize)
-                        .or_insert_with(|| (pmt.generation, Vec::new()))
-                        .1
+                        .or_insert_with(|| AdapterService {
+                            generation: pmt.generation,
+                            start_count: pmt.start_count,
+                            pids: Vec::new(),
+                            name: pmt.name.clone(),
+                        })
+                        .pids
                         .push(pid);
                 }
             }
@@ -1656,24 +1669,41 @@ impl CaRuntime {
                 .descrambler
                 .send(DescramblerCommand::RemoveService { pmt_id });
         }
-        for (pmt_id, (generation, mut pids)) in wanted {
-            pids.sort_unstable();
+        for (pmt_id, mut next) in wanted {
+            next.pids.sort_unstable();
             let reused = ca
                 .services
                 .get(&pmt_id)
-                .is_some_and(|(known, _)| *known != generation);
+                .is_some_and(|known| known.generation != next.generation);
             if reused {
                 ca.services.remove(&pmt_id);
                 let _ = ca
                     .descrambler
                     .send(DescramblerCommand::RemoveService { pmt_id });
             }
-            if ca.services.get(&pmt_id).map(|(_, pids)| pids) != Some(&pids) {
+            let prev = ca.services.get(&pmt_id);
+            let pids_changed = prev.is_none_or(|known| known.pids != next.pids);
+            let restarted = prev.is_some_and(|known| known.start_count != next.start_count);
+            let name_changed = prev.map_or(!next.name.is_empty(), |known| known.name != next.name);
+            if pids_changed {
                 let _ = ca.descrambler.send(DescramblerCommand::UpdatePids {
                     pmt_id,
-                    pids: pids.clone(),
+                    pids: next.pids.clone(),
                 });
-                ca.services.insert(pmt_id, (generation, pids));
+            }
+            if restarted {
+                let _ = ca
+                    .descrambler
+                    .send(DescramblerCommand::ResetStamps { pmt_id });
+            }
+            if name_changed {
+                let _ = ca.descrambler.send(DescramblerCommand::SetServiceName {
+                    pmt_id,
+                    name: next.name.clone(),
+                });
+            }
+            if pids_changed || restarted || name_changed {
+                ca.services.insert(pmt_id, next);
             }
         }
         if ca.pid_table != pid_table {
@@ -4362,5 +4392,65 @@ mod window_tests {
         assert!(dvbapi.tx_buf.is_empty());
         assert_eq!(dvbapi.tx_offset, 0);
         assert!(dvbapi.tx_stalled_since.is_none());
+    }
+
+    #[test]
+    fn sync_adapter_forwards_service_name_and_reset_stamps() {
+        let mut sched = Scheduler::new();
+        sched.add_adapter(
+            0,
+            ms_sched::AdapterConfig::new(ms_tuner::DeliverySystem::DvbS2),
+            Box::new(NullSchedTuner),
+        );
+        let pmt_id = sched.pmt_add(0, 10, 0x100);
+        sched.mark_pid_add(0, 0, 0x101);
+        if let Some(entry) = sched.find_pid_mut(0, 0x101) {
+            entry.pmt = pmt_id;
+        }
+        sched.start_pmt(pmt_id);
+        let mut ca = CaRuntime::new(&Options::default());
+        let (tx, rx) = mpsc::channel();
+        ca.adapters.insert(
+            0,
+            AdapterCa {
+                descrambler: tx,
+                services: BTreeMap::new(),
+                ca_active: false,
+                pids_all: false,
+                stats: DescramblerStats::default(),
+                pending_stats: None,
+                stats_generations: BTreeMap::new(),
+                pid_table: Vec::new(),
+            },
+        );
+        ca.sync_adapter(&sched, 0);
+        let first: Vec<_> = rx.try_iter().collect();
+        assert!(first.iter().any(|c| matches!(
+            c,
+            DescramblerCommand::UpdatePids { pmt_id: id, pids }
+                if *id == pmt_id as usize && pids == &[0x101]
+        )));
+
+        // SDT naming the PMT triggers SetServiceName without re-sending UpdatePids.
+        if let Some(pmt) = sched.pmt_slot_mut(pmt_id) {
+            pmt.name = "BBC One".to_owned();
+            pmt.state = PmtState::Running;
+        }
+        ca.sync_adapter(&sched, 0);
+        let named: Vec<_> = rx.try_iter().collect();
+        assert!(named.iter().any(|c| matches!(
+            c,
+            DescramblerCommand::SetServiceName { pmt_id: id, name }
+                if *id == pmt_id as usize && name == "BBC One"
+        )));
+
+        // Re-entering start_pmt on the same slot sends ResetStamps.
+        sched.start_pmt(pmt_id);
+        ca.sync_adapter(&sched, 0);
+        let restarted: Vec<_> = rx.try_iter().collect();
+        assert!(restarted.iter().any(|c| matches!(
+            c,
+            DescramblerCommand::ResetStamps { pmt_id: id } if *id == pmt_id as usize
+        )));
     }
 }

@@ -128,6 +128,8 @@ pub struct Pmt {
     pub version: i32,
     /// Creation generation, bumped only when the slot is allocated (`pmt_add`).
     pub generation: u64,
+    /// Bumped each time `start_pmt` transitions the slot into `Starting`.
+    pub start_count: u64,
     /// Number of valid entries in [`Pmt::ca`].
     pub caids: usize,
     /// Reusable CA descriptor entries.
@@ -168,6 +170,7 @@ impl Pmt {
             adapter: -1,
             version: -1,
             generation: 0,
+            start_count: 0,
             caids: 0,
             ca: Vec::new(),
             descriptors: Vec::new(),
@@ -362,6 +365,7 @@ impl Scheduler {
         pmt.enabled = true;
         pmt.allocated = true;
         pmt.generation = generation;
+        pmt.start_count = 0;
         pmt.sid = sid;
         pmt.pid = pmt_pid;
         pmt.adapter = adapter;
@@ -1052,6 +1056,7 @@ impl Scheduler {
             && pmt.state != PmtState::Starting
         {
             pmt.state = PmtState::Starting;
+            pmt.start_count = pmt.start_count.wrapping_add(1);
             self.bump_sync_version();
         }
         if filter >= 0 {

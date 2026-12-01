@@ -27,6 +27,18 @@ pub enum DescramblerCommand {
         /// PIDs whose scrambled packets belong to the service.
         pids: Vec<u16>,
     },
+    /// Updates the service name used in late-CW and margin logs.
+    SetServiceName {
+        /// PMT slot id.
+        pmt_id: usize,
+        /// Service name from SDT.
+        name: String,
+    },
+    /// Resets decrypt stamps and undecrypted counters on `start_pmt`.
+    ResetStamps {
+        /// PMT slot id.
+        pmt_id: usize,
+    },
     /// Re-validate the next CW (`disable_cw` after a CAPMT send).
     DisableCw {
         /// PMT slot id.
@@ -78,6 +90,15 @@ impl fmt::Debug for DescramblerCommand {
                 .debug_struct("UpdatePids")
                 .field("pmt_id", pmt_id)
                 .field("pids", pids)
+                .finish(),
+            Self::SetServiceName { pmt_id, name } => f
+                .debug_struct("SetServiceName")
+                .field("pmt_id", pmt_id)
+                .field("name", name)
+                .finish(),
+            Self::ResetStamps { pmt_id } => f
+                .debug_struct("ResetStamps")
+                .field("pmt_id", pmt_id)
                 .finish(),
             Self::DisableCw { pmt_id } => {
                 f.debug_struct("DisableCw").field("pmt_id", pmt_id).finish()
@@ -214,6 +235,10 @@ impl DescramblerStage {
             DescramblerCommand::UpdatePids { pmt_id, pids } => {
                 self.descrambler.set_service_pids(pmt_id, &pids)
             }
+            DescramblerCommand::SetServiceName { pmt_id, name } => {
+                self.descrambler.set_service_name(pmt_id, name)
+            }
+            DescramblerCommand::ResetStamps { pmt_id } => self.descrambler.reset_stamps(pmt_id),
             DescramblerCommand::DisableCw { pmt_id } => self.descrambler.disable_cw(pmt_id),
             DescramblerCommand::RemoveService { pmt_id } => self.descrambler.remove_service(pmt_id),
             DescramblerCommand::Ca(CaEvent::ControlWord {

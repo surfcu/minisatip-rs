@@ -260,7 +260,7 @@ Each milestone lists exit criteria. Tick only when all criteria hold.
 - [x] Upstream #1565 (`fix-1565-ddci-sdt17`): reserve DDCI PID 17 for generated SDT and
   ignore transponder PID 0/17 mappings (avoiding the `dd_ad[0] = 17` reverse-table
   overwrite and CI-side PID 0 teardown traps)
-- [ ] Upstream #1558 (`88bf2fe`): late-CW / scrambled-burst margin diagnostics (`DEV-163`)
+- [x] Upstream #1558 (`4b6f0ba`/`88bf2fe`): late-CW / scrambled-burst margin diagnostics (`DEV-163`)
 - [ ] Upstream #1527 (`b78943f`): `enigma-ddci` MTD DVR loopback over `/dev/ciN` on 4K
   Enigma2 receivers (port or record as out-of-scope deviation; also sync #1548
   `key_ecmpids` when bumping the C++ harness baseline)
@@ -484,6 +484,12 @@ Unvalidated rows must be called out in release notes.
     `23-ddci-rejoin`, `24-ddci-multi` with `-c 1:**2`, and `25-ddci-two-adapters` with colliding
     PID/ECM remapping across 2 tuners -> 1 DDCI adapter). All 25 scenarios pass C++-vs-Rust
     against `harness/golden` (`--fast --runs 10`).
+  - Ported upstream `#1558` (`4b6f0ba`, late-CW & pre-switch lead-margin diagnostics, `DEV-163`):
+    tracked per-service `undecrypted_since`/`undecrypted_pkts` in `Descrambler::decrypt_batch`,
+    emitted `first CW for parity` / `CW for parity ... late by` `LOG` lines on CW arrival and
+    `ready ... ms before switch` `LOGM` lines at parity switches, forwarded SDT service names
+    (`SetServiceName`) and `start_pmt` stamp resets (`ResetStamps` via `Pmt::start_count`) from
+    `ca.rs`, and ported `test_late_cw_counters` plus log/margin/unkeyed-silence unit tests.
 - **Prior session (2026-11-23/24, pre-soak M10 batch):** merged to `main` (`2c7ccbd`) and deployed:
   - `V-01`–`V-14` Rust port fixes (mipsel `CA_RESET`/`CA_GET_SLOT_INFO` ioctls, SRT lock order,
     non-destructive PMT parse order, `-e`-disabled slot preservation, bounded `satipc` RTSP/TCP
@@ -645,8 +651,8 @@ Unvalidated rows must be called out in release notes.
     comparison (Rust soak metrics captured; C++ baseline pending).
   - Second CI (adapter 9) once a CAM is in; test the enigma2 CI routing once a CAM
     is in that box.
-  - M10 follow-ups: upstream `#1558` late-CW diagnostics, `#1527` `enigma-ddci` decision, Step 3
-    `--cam-recovery` `CA_RESET` escalation, and DDCI idle-edge writer evaluation.
+  - M10 follow-ups: `#1527` `enigma-ddci` decision, Step 3 `--cam-recovery` `CA_RESET` escalation,
+    and DDCI idle-edge writer evaluation.
 - **Blockers:** no SAT>IP server (M8 exit).
 - **CI+ (2026-10-24):** content control runs behind the `ci-plus` feature: a slot
   keeps CI+ when `{cert_dir}/root.pem` exists and `-C` was not given, and CI+ keys
@@ -846,5 +852,5 @@ Unvalidated rows must be called out in release notes.
   CAM blocked after a CAM MMI error message until restart (#63), in CI+ and in plain CI,
   with C++ as well as minisatip-rs; `--cam-recovery` (#80, a CAPMT re-send since #88, plus
   the per-service re-join of #94) is the plain-CI recovery under test. Upstream: the DDCI
-  EMM fix catalinii/minisatip#1555 merged (`3b40870` / `v2.0.188`); #1565, #1558 and #1527
-  are queued for M10.
+  EMM fix catalinii/minisatip#1555 merged (`3b40870` / `v2.0.188`); #1565 and #1558 are ported in
+  minisatip-rs; #1527 is queued for M10.

@@ -53,12 +53,16 @@ struct CwSlot {
 
 /// Descrambling state of one service (the `SPMT` decrypt fields).
 struct Service {
+    name: String,
     pids: Vec<u16>,
     parity: i8,
     update_cw: bool,
     last_update_cw: i64,
     last_decrypt_ok: i64,
     last_scrambled_pkt: i64,
+    // Start and size of the current run of batches dropped for lack of a CW.
+    undecrypted_since: Option<i64>,
+    undecrypted_pkts: usize,
     cw: Option<usize>,
     batch: Vec<usize>,
 }
@@ -378,16 +382,48 @@ impl Descrambler {
         self.services.insert(
             pmt_id,
             Service {
+                name: String::new(),
                 pids,
                 parity: -1,
                 update_cw: true,
                 last_update_cw: 0,
                 last_decrypt_ok: 0,
                 last_scrambled_pkt: 0,
+                undecrypted_since: None,
+                undecrypted_pkts: 0,
                 cw: None,
                 batch: Vec::new(),
             },
         );
+    }
+
+    /// Updates the channel name shown in late-CW / margin diagnostics.
+    pub fn set_service_name(&mut self, pmt_id: usize, name: String) {
+        if let Some(service) = self.services.get_mut(&pmt_id) {
+            service.name = name;
+        }
+    }
+
+    /// Resets decrypt timestamps and undecrypted-run counters (`start_pmt`).
+    pub fn reset_stamps(&mut self, pmt_id: usize) {
+        if let Some(service) = self.services.get_mut(&pmt_id) {
+            service.last_decrypt_ok = 0;
+            service.last_scrambled_pkt = 0;
+            service.undecrypted_since = None;
+            service.undecrypted_pkts = 0;
+        }
+    }
+
+    /// Start timestamp and packet count of the active undecrypted-batch run.
+    pub fn undecrypted_state(&self, pmt_id: usize) -> Option<(Option<i64>, usize)> {
+        self.services
+            .get(&pmt_id)
+            .map(|s| (s.undecrypted_since, s.undecrypted_pkts))
+    }
+
+    /// Timestamp when slot `id` was first activated (`cws[id]->set_time`).
+    pub fn slot_set_time(&self, id: usize) -> Option<i64> {
+        self.slots.get(id)?.as_ref().map(|s| s.set_time)
     }
 
     /// Remaps a tracked service's PIDs, keeping its CWs (`p->pmt` claim moves).
@@ -818,17 +854,78 @@ impl Descrambler {
         self.update_cw(pmt_id, buf, now);
         let service = self.services.get_mut(&pmt_id).expect("present");
         let batch = std::mem::take(&mut service.batch);
-        if let Some(slot) = service.cw.and_then(|c| self.slots[c].as_mut()) {
-            slot.cipher.decrypt(&slot.key, &mut payloads(buf, &batch));
-            for &off in &batch {
-                buf[off + 3] &= 0x3F;
+        let Some(slot) = service.cw.and_then(|c| self.slots[c].as_mut()) else {
+            if service.undecrypted_since.is_none() {
+                service.undecrypted_since = Some(now);
             }
-            if !service.update_cw {
-                service.last_decrypt_ok = now;
+            service.undecrypted_pkts += batch.len();
+            service.batch = batch;
+            service.batch.clear();
+            return;
+        };
+        if let Some(since) = service.undecrypted_since.take() {
+            let delay = now - since;
+            let pkts = std::mem::take(&mut service.undecrypted_pkts);
+            if service.last_decrypt_ok == 0 {
+                ms_log::log!(
+                    "PMT {} ({}): first CW for parity {} after {} ms, {} packets not decrypted",
+                    pmt_id,
+                    service.name,
+                    service.parity,
+                    delay,
+                    pkts
+                );
+            } else {
+                ms_log::log!(
+                    "PMT {} ({}): CW for parity {} late by {} ms, {} packets not decrypted",
+                    pmt_id,
+                    service.name,
+                    service.parity,
+                    delay,
+                    pkts
+                );
             }
+        }
+        slot.cipher.decrypt(&slot.key, &mut payloads(buf, &batch));
+        for &off in &batch {
+            buf[off + 3] &= 0x3F;
+        }
+        if !service.update_cw {
+            service.last_decrypt_ok = now;
         }
         service.batch = batch;
         service.batch.clear();
+    }
+
+    /// Logs how early the incoming parity's unused CW arrived before a switch (`log_cw_margin`).
+    fn log_cw_margin(&self, pmt_id: usize, cp: i8, now: i64) {
+        let mut best: Option<(usize, i64)> = None;
+        for (id, slot) in self.slots.iter().enumerate() {
+            let Some(c) = slot else { continue };
+            if c.enabled
+                && c.pmt == pmt_id
+                && c.parity as i8 == cp
+                && c.set_time == 0
+                && now <= c.expiry
+                && best.is_none_or(|(_, time)| time < c.time)
+            {
+                best = Some((id, c.time));
+            }
+        }
+        if let Some((cw_id, cw_time)) = best {
+            let name = self
+                .services
+                .get(&pmt_id)
+                .map_or("", |service| service.name.as_str());
+            ms_log::logm!(
+                "PMT {} ({}): CW {} for parity {} ready {} ms before switch",
+                pmt_id,
+                name,
+                cw_id,
+                cp,
+                now - cw_time
+            );
+        }
     }
 
     /// Decrypts every scrambled packet of a tracked service (`pmt_decrypt_stream`).
@@ -867,6 +964,7 @@ impl Descrambler {
             }
             if service.parity != cp {
                 self.decrypt_batch(pmt, buf, now);
+                self.log_cw_margin(pmt, cp, now);
                 let service = self.services.get_mut(&pmt).expect("present");
                 service.parity = cp;
                 service.update_cw = true;
