@@ -64,7 +64,12 @@ Details are in [docs/hardware-matrix.md](docs/hardware-matrix.md).
   backoff (`30m → 1h → 2h → 4h` cap) that decays only after `2×cooldown` sustained
   post-ready clean descrambling.
 - The runtime drives `ms_ca::CaDevice` directly, one PMT at a time as the scheduler offers
-  and removes it (the C++ event-driven path); there are no alternative CA policies yet (M10).
+  and removes it (the C++ event-driven path). Optional M10 CA policies (all off / C++-default
+  by default, every build; DEV-305) sit on that `CaSink` hook and DDCI allocator:
+  `--ca-lazy-leave seconds` defers `del_pmt` with in-place rescue and slot-pressure eviction,
+  `--ca-rejoin-debounce ms` delays fresh rejoins after a real leave, and
+  `--ca-balance slots|bw|pack` switches multi-CAM DDCI selection from fewest channels (`slots`)
+  to lowest live CI input bitrate (`bw`) or same-adapter CAT/EMM packing (`pack`).
 - Netceiver is parked (PLAN §3): the `ms-tuner` backend exists but the binary does
   not use it, and `-n` is an unknown option, as in a C++ build without NETCVCLIENT.
 

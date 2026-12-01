@@ -322,6 +322,18 @@ pub enum DropEncrypted {
     Stuff = 2,
 }
 
+/// Multi-CAM DDCI selection policy (`--ca-balance`).
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub enum CaBalance {
+    /// C++ default: fewest active channels (`min d.channels`).
+    #[default]
+    Slots,
+    /// Lowest live CI input bitrate (`tx_bps`), tie-breaking on fewest channels.
+    Bandwidth,
+    /// Prefer a non-full CAM already serving the same host adapter, else most-loaded non-full CAM.
+    Pack,
+}
+
 /// All values set by the C++ `set_options`, with the same defaults.
 #[derive(Debug, Clone, PartialEq)]
 pub struct Options {
@@ -523,6 +535,12 @@ pub struct Options {
     pub cam_recovery_no_zap_guard: bool,
     /// `--cam-recovery-reset`: escalate confirmed `cam_stuck`/`cam_single_stuck` to single-slot `CA_RESET`.
     pub cam_recovery_reset: bool,
+    /// `--ca-lazy-leave` seconds: defer CI/DDCI PMT leaves to avoid CAPMT churn on quick returns (0 = off).
+    pub ca_lazy_leave: i32,
+    /// `--ca-rejoin-debounce` ms: minimum wait after a real CI/DDCI leave before re-offering `(adapter, sid)` (0 = off).
+    pub ca_rejoin_debounce: i32,
+    /// `--ca-balance`: multi-CAM DDCI selection strategy (`slots`, `bw`, or `pack`).
+    pub ca_balance: CaBalance,
     /// `-h`/`--help` was requested; parsing stopped there.
     pub help: bool,
     /// `--version` was requested; parsing stopped there.
@@ -661,6 +679,9 @@ impl Default for Options {
             cam_recovery: 0,
             cam_recovery_no_zap_guard: false,
             cam_recovery_reset: false,
+            ca_lazy_leave: 0,
+            ca_rejoin_debounce: 0,
+            ca_balance: CaBalance::Slots,
             help: false,
             version: false,
             unicable: Vec::new(),

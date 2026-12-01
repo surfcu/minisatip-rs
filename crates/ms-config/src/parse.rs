@@ -74,6 +74,9 @@ enum OptId {
     CamRecovery,
     CamRecoveryNoZapGuard,
     CamRecoveryReset,
+    CaLazyLeave,
+    CaRejoinDebounce,
+    CaBalance,
     CaPin,
     Ipv6,
     NoPidsAll,
@@ -522,6 +525,24 @@ const OPTIONS: &[OptSpec] = &[
         short: None,
         kind: ArgKind::None,
         id: OptId::CamRecoveryReset,
+    },
+    OptSpec {
+        long: "ca-lazy-leave",
+        short: None,
+        kind: ArgKind::Required,
+        id: OptId::CaLazyLeave,
+    },
+    OptSpec {
+        long: "ca-rejoin-debounce",
+        short: None,
+        kind: ArgKind::Required,
+        id: OptId::CaRejoinDebounce,
+    },
+    OptSpec {
+        long: "ca-balance",
+        short: None,
+        kind: ArgKind::Required,
+        id: OptId::CaBalance,
     },
     OptSpec {
         long: "ca-channels",
@@ -1036,6 +1057,27 @@ impl Parser<'_> {
             }
             OptId::CamRecoveryNoZapGuard => self.opts.cam_recovery_no_zap_guard = true,
             OptId::CamRecoveryReset => self.opts.cam_recovery_reset = true,
+            OptId::CaLazyLeave => {
+                self.opts.ca_lazy_leave = parse_int(value, 0).max(0);
+            }
+            OptId::CaRejoinDebounce => {
+                self.opts.ca_rejoin_debounce = parse_int(value, 0).max(0);
+            }
+            OptId::CaBalance => {
+                self.opts.ca_balance = match value.to_ascii_lowercase().as_str() {
+                    "slots" => CaBalance::Slots,
+                    "bw" | "bandwidth" => CaBalance::Bandwidth,
+                    "pack" => CaBalance::Pack,
+                    _ => {
+                        return Err(OptError::InvalidValue {
+                            option: "--ca-balance".into(),
+                            message: "Invalid --ca-balance value, expected slots, bw, or pack"
+                                .into(),
+                            show_usage: true,
+                        });
+                    }
+                };
+            }
             OptId::CaChannels => self.parse_ca_channels(value),
             OptId::HwDescrambler => self.opts.hw_descrambler = true,
             OptId::SdtCharset => {

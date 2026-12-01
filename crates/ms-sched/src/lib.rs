@@ -10,6 +10,7 @@ use std::sync::atomic::{AtomicU32, Ordering};
 use ms_psi::CharsetOverride;
 use ms_tuner::{DeliverySystem, PidSet, Polarization, TuneParams};
 
+pub mod ca_policy;
 pub mod pmt;
 
 /// `#define DEFAULT_LOG LOG_ADAPTER` (adapter.cpp:58).
@@ -1035,10 +1036,11 @@ impl Scheduler {
             self.mark_pid_deleted(index, sid, None);
         }
         self.update_pids(index);
-        if count == 0
-            && let Some(adapter) = self.adapters[index].as_mut()
-        {
-            adapter.tuner.standby();
+        if count == 0 {
+            let _ = self.flush_ca_policies_for_adapter(index);
+            if let Some(adapter) = self.adapters[index].as_mut() {
+                adapter.tuner.standby();
+            }
         }
     }
 

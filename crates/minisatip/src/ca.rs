@@ -1,7 +1,7 @@
 //! CA wiring on the control thread (`pmt_process_stream`): sections feed the PMT
 //! tables, which offer services to the CA drivers; CWs go to the data planes.
 
-use std::cell::RefCell;
+use std::cell::{Cell, RefCell};
 use std::collections::BTreeMap;
 use std::io::{self, Read, Write};
 use std::rc::Rc;
@@ -16,13 +16,14 @@ use ms_ca_drivers::descramble::{
 use ms_ca_drivers::dvbapi::transport::{self, Stream};
 use ms_ca_drivers::dvbapi::{DvbapiClient, DvbapiConfig, PmtStatus, PollAction};
 use ms_ca_drivers::en50221::AdapterInfo;
-use ms_config::{DropEncrypted, Options};
+use ms_config::{CaBalance, DropEncrypted, Options};
 
 use crate::ddci::{DdciCapture, DdciHub, DdciSink, DdciStage};
 use crate::dvbca::{DeviceView, Dvbca, DvbcaSettings, DvbcaSink, Notice, PendingOffers};
-use ms_ca_drivers::ddci::{CamInfo, DDCI_SID};
+use ms_ca_drivers::ddci::{CamBalancePolicy, CamInfo, DDCI_SID};
 use ms_net::dataplane::{AdapterHandle, Command};
 use ms_net::web::{CaDeviceState, KeyChannel, KeyState};
+use ms_sched::ca_policy::{CaPolicyConfig, PolicySink};
 use ms_sched::pmt::{
     CaSink, FILTER_ADD_REMOVE, FILTER_CRC, FILTER_EMM, FILTER_REVERSE, FilterTarget, PmtState,
 };
@@ -83,7 +84,11 @@ pub struct CaRuntime {
     dvbapi: Option<Dvbapi>,
     dvbca: Option<DvbcaState>,
     ddci: Option<DdciLink>,
+    ddci_attached: Rc<Cell<bool>>,
+    ci_adapters: Rc<RefCell<BTreeSet<usize>>>,
     dvbca_settings: DvbcaSettings,
+    ca_policy: CaPolicyConfig,
+    balance_policy: CamBalancePolicy,
     /// `--cam-ecm-trace`: the DDCI hub counts ECM/EMM packets.
     ecm_trace: bool,
     /// `--hw-descrambler`: cipher registry for `(aid, pa, fe)` and the CA id.
@@ -160,6 +165,15 @@ impl CaRuntime {
             .iter()
             .map(|entry| (usize::from(entry.adapter), i64::from(entry.timeout_ms)))
             .collect();
+        let ca_policy = CaPolicyConfig {
+            lazy_leave_ms: i64::from(opts.ca_lazy_leave).max(0) * 1000,
+            rejoin_debounce_ms: i64::from(opts.ca_rejoin_debounce).max(0),
+        };
+        let balance_policy = match opts.ca_balance {
+            CaBalance::Slots => CamBalancePolicy::Slots,
+            CaBalance::Bandwidth => CamBalancePolicy::Bandwidth,
+            CaBalance::Pack => CamBalancePolicy::Pack,
+        };
         Self {
             #[cfg(feature = "diag-log")]
             capture,
@@ -175,7 +189,11 @@ impl CaRuntime {
             dvbapi,
             dvbca: None,
             ddci: None,
+            ddci_attached: Rc::new(Cell::new(false)),
+            ci_adapters: Rc::new(RefCell::new(BTreeSet::new())),
             dvbca_settings,
+            ca_policy,
+            balance_policy,
             ecm_trace: cfg!(feature = "diag-log") && opts.cam_ecm_trace,
             hw: None,
             hw_nodes: BTreeMap::new(),
@@ -335,11 +353,24 @@ impl CaRuntime {
 
     /// Registers the DDCI CA (`ddci_init`); call before spawning tuner adapters.
     pub fn attach_ddci(&mut self, sched: &mut Scheduler, hub: DdciHub) {
-        if self.ecm_trace {
-            hub.lock().ddci.table_trace = Some(Default::default());
+        self.ddci_attached.set(true);
+        {
+            let mut state = hub.lock();
+            state.ddci.balance_policy = self.balance_policy;
+            if self.ecm_trace {
+                state.ddci.table_trace = Some(Default::default());
+            }
+            self.ci_adapters
+                .borrow_mut()
+                .extend(state.ddci.devices.keys().copied());
         }
-        let sink = DdciSink { hub: hub.clone() };
-        let ca_id = sched.add_ca(Box::new(Offering::new(sink, &self.offered)));
+        let offered = Offering::new(DdciSink { hub: hub.clone() }, &self.offered);
+        let sink: Box<dyn CaSink> = if self.ca_policy.is_active() {
+            Box::new(PolicySink::new(offered, self.ca_policy).with_cross_adapter_evict(true))
+        } else {
+            Box::new(offered)
+        };
+        let ca_id = sched.add_ca(sink);
         ms_log::log!("Registered DDCI CA {}", ca_id);
         // ddci_init_dev accepts every adapter.
         for aid in 0..MAX_ADAPTERS {
@@ -538,7 +569,21 @@ impl CaRuntime {
         let caids = Rc::new(RefCell::new(BTreeMap::new()));
         let pending = PendingOffers::default();
         let sink = DvbcaSink::new(Rc::clone(&dvbca), Rc::clone(&caids), Rc::clone(&pending));
-        let ca_id = sched.add_ca(Box::new(Offering::new(sink, &self.offered)));
+        let offered = Offering::new(sink, &self.offered);
+        let boxed: Box<dyn CaSink> = if self.ca_policy.is_active() {
+            let ddci_attached = Rc::clone(&self.ddci_attached);
+            let ci_adapters = Rc::clone(&self.ci_adapters);
+            Box::new(
+                PolicySink::new(offered, self.ca_policy)
+                    .with_cross_adapter_evict(false)
+                    .with_bypass(move |aid| {
+                        ddci_attached.get() && ci_adapters.borrow().contains(&aid)
+                    }),
+            )
+        } else {
+            Box::new(offered)
+        };
+        let ca_id = sched.add_ca(boxed);
         self.dvbca = Some(DvbcaState {
             dvbca,
             caids,
@@ -551,6 +596,11 @@ impl CaRuntime {
 
     /// `dvbca_init_dev` for an opened DVB adapter.
     pub fn dvbca_init_dev(&self, info: AdapterInfo) {
+        if info.kind == ms_ca_drivers::en50221::AdapterKind::Ci
+            && let Ok(aid) = usize::try_from(info.id)
+        {
+            self.ci_adapters.borrow_mut().insert(aid);
+        }
         if let Some(state) = self.dvbca.as_ref() {
             state.dvbca.init_dev(info);
             // C++ inits the CAM before any PMT is read; the worker does it later, so a DDCI
@@ -629,6 +679,9 @@ impl CaRuntime {
             }
             Notice::Released(ids) => {
                 for (pmt_id, generation) in ids {
+                    if let Ok(id) = usize::try_from(pmt_id) {
+                        let _ = sched.drop_ca_policy_pending(ca_id, id, generation);
+                    }
                     let Some(pmt) = sched.pmt(pmt_id) else {
                         ms_log::debugm!(
                             "CA {}: notice for pmt {} gen {} dropped, slot is gone",
@@ -971,6 +1024,9 @@ impl CaRuntime {
     /// Handles driver events until none are left, then pushes the new state
     /// to the data planes.
     pub fn after_scheduler(&mut self, sched: &mut Scheduler, handles: &[Option<AdapterHandle>]) {
+        if sched.tick_ca_policies() > 0 {
+            self.sync_dirty = true;
+        }
         loop {
             let event = self
                 .dvbapi
@@ -4452,5 +4508,214 @@ mod window_tests {
             c,
             DescramblerCommand::ResetStamps { pmt_id: id } if *id == pmt_id as usize
         )));
+    }
+
+    #[test]
+    fn ca_runtime_wires_balance_policy_and_lazy_leave_on_ddci() {
+        use ms_ca_drivers::ddci::CamBalancePolicy;
+
+        let opts = Options {
+            ca_balance: ms_config::CaBalance::Bandwidth,
+            ca_lazy_leave: 10,
+            ..Options::default()
+        };
+        let mut ca = CaRuntime::new(&opts);
+        let mut sched = Scheduler::new();
+        sched.add_adapter(
+            0,
+            ms_sched::AdapterConfig::new(ms_tuner::DeliverySystem::DvbS2),
+            Box::new(NullSchedTuner),
+        );
+        let mut ci_cfg = ms_sched::AdapterConfig::new(ms_tuner::DeliverySystem::DvbS2);
+        ci_cfg.adapter_type = AdapterType::Ci;
+        sched.add_adapter(1, ci_cfg, Box::new(NullSchedTuner));
+
+        let hub = DdciHub::new();
+        hub.open_device(1, Box::new(crate::ddci::NullWriter), true);
+        ca.attach_ddci(&mut sched, hub.clone());
+        assert_eq!(hub.lock().ddci.balance_policy, CamBalancePolicy::Bandwidth);
+        {
+            let mut state = hub.lock();
+            state.ddci.cams.insert(
+                1,
+                CamInfo {
+                    initialized: true,
+                    enabled: true,
+                    ..CamInfo::default()
+                },
+            );
+            state.ddci.add_caid_mask(1, 0x0B00, 0xFFFF);
+            state.ddci.devices.get_mut(&1).unwrap().max_channels = 2;
+        }
+
+        let pmt_id = sched.pmt_add(0, 100, 0x100);
+        sched.pmt_add_caid(pmt_id, 0x0B00, 0x500, &[]);
+        sched.pmt_add_stream_pid(pmt_id, 0x101, 2, false, true);
+        sched.pmt_add_active_pmt(0, pmt_id);
+        sched.start_pmt(pmt_id);
+        sched.send_pmt_to_cas(0, pmt_id);
+        assert_eq!(hub.lock().ddci.devices[&1].channels, 1);
+
+        // Stop within lazy-leave window keeps DDCI slot alive; quick restart rescues without remap.
+        sched.stop_pmt(pmt_id);
+        assert_eq!(hub.lock().ddci.devices[&1].channels, 1, "leave deferred");
+        sched.start_pmt(pmt_id);
+        sched.send_pmt_to_cas(0, pmt_id);
+        assert_eq!(hub.lock().ddci.devices[&1].channels, 1, "rescued in place");
+
+        // Adapter retune/clear immediately flushes deferred leave and frees the DDCI slot.
+        sched.stop_pmt(pmt_id);
+        assert_eq!(hub.lock().ddci.devices[&1].channels, 1);
+        sched.clear_pmt_for_adapter(0);
+        assert_eq!(hub.lock().ddci.devices[&1].channels, 0);
+    }
+
+    #[test]
+    fn ca_runtime_lazy_leave_suppresses_capmt_churn_and_evicts_on_full_cam() {
+        use ms_ca_drivers::en50221::link::{CA_CI_LINK, CA_CI_MODULE_PRESENT, CA_CI_MODULE_READY};
+        use ms_ca_drivers::en50221::{CaLink, CaOpener, SlotInfo, SystemClock};
+        use ms_fakecam::{CamConfig, FakeCam};
+        use std::collections::VecDeque;
+        use std::sync::{Arc, Mutex};
+
+        struct Link {
+            cam: Arc<Mutex<FakeCam>>,
+            rx: VecDeque<Vec<u8>>,
+        }
+        impl CaLink for Link {
+            fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+                let Some(msg) = self.rx.pop_front() else {
+                    return Err(io::ErrorKind::WouldBlock.into());
+                };
+                buf[..msg.len()].copy_from_slice(&msg);
+                Ok(msg.len())
+            }
+            fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
+                if let Some(reply) = self.cam.lock().unwrap().handle_tpdu(buf) {
+                    self.rx.push_back(reply);
+                }
+                Ok(buf.len())
+            }
+            fn reset(&mut self) -> io::Result<()> {
+                Ok(())
+            }
+            fn slot_info(&mut self) -> io::Result<SlotInfo> {
+                Ok(SlotInfo {
+                    kind: CA_CI_LINK,
+                    flags: CA_CI_MODULE_PRESENT | CA_CI_MODULE_READY,
+                })
+            }
+            fn sleep_ms(&mut self, _: u32) {}
+        }
+        struct Opener(Arc<Mutex<FakeCam>>);
+        impl CaOpener for Opener {
+            fn open(&mut self, _: &str) -> io::Result<Box<dyn CaLink>> {
+                Ok(Box::new(Link {
+                    cam: Arc::clone(&self.0),
+                    rx: VecDeque::new(),
+                }))
+            }
+        }
+
+        let cam = Arc::new(Mutex::new(FakeCam::new(
+            CamConfig::default(),
+            Arc::new(ms_fakecam::ManualClock::new(0)),
+        )));
+        let opts = Options {
+            ca_lazy_leave: 30,
+            ..Options::default()
+        };
+        let mut ca = CaRuntime::new(&opts);
+        let mut sched = Scheduler::new();
+        sched.add_adapter(
+            0,
+            ms_sched::AdapterConfig::new(ms_tuner::DeliverySystem::DvbS2),
+            Box::new(NullSchedTuner),
+        );
+        let dvbca = Dvbca::spawn(
+            ca.dvbca_settings(),
+            Box::new(Opener(Arc::clone(&cam))),
+            Arc::new(SystemClock::default()),
+        )
+        .expect("spawn dvbca");
+        ca.attach_dvbca(&mut sched, dvbca);
+        ca.dvbca_init_dev(AdapterInfo::dvb(0, 0, 0));
+
+        // Wait until FakeCam reaches CA_INFO and exposes CAID 0x0B00.
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while Instant::now() < deadline {
+            ca.dvbca_notices(&mut sched);
+            if ca
+                .dvbca
+                .as_ref()
+                .is_some_and(|s| s.caids.borrow().get(&0).is_some_and(|c| !c.is_empty()))
+            {
+                break;
+            }
+            thread::sleep(Duration::from_millis(10));
+        }
+        assert!(
+            ca.dvbca.as_ref().is_some_and(|s| s
+                .caids
+                .borrow()
+                .get(&0)
+                .is_some_and(|c| !c.is_empty())),
+            "CAM initialized"
+        );
+
+        let p1 = sched.pmt_add(0, 100, 0x100);
+        sched.pmt_add_caid(p1, 0x0B00, 0x500, &[]);
+        sched.pmt_add_stream_pid(p1, 0x101, 2, false, true);
+        sched.pmt_add_active_pmt(0, p1);
+        sched.start_pmt(p1);
+        sched.send_pmt_to_cas(0, p1);
+        let count_capmts = || {
+            cam.lock()
+                .unwrap()
+                .recorder()
+                .apdus()
+                .iter()
+                .filter(|r| {
+                    matches!(
+                        r.event,
+                        ms_fakecam::Event::Apdu { tag, .. }
+                            if tag == ms_ca_drivers::en50221::consts::TAG_CA_PMT
+                    )
+                })
+                .count()
+        };
+        assert_eq!(count_capmts(), 1, "initial join sent 1 CA_PMT");
+
+        // Stop and re-join p1 within 30 s: zero additional CA_PMT APDUs sent to the CAM.
+        sched.stop_pmt(p1);
+        sched.start_pmt(p1);
+        sched.send_pmt_to_cas(0, p1);
+        assert_eq!(
+            count_capmts(),
+            1,
+            "lazy-leave rescue suppressed leave+join CAPMT churn"
+        );
+
+        // Stop p1 and offer p2 on the 1-slot CAM: immediate eviction frees the slot for p2.
+        sched.stop_pmt(p1);
+        let p2 = sched.pmt_add(0, 200, 0x200);
+        sched.pmt_add_caid(p2, 0x0B00, 0x501, &[]);
+        sched.pmt_add_stream_pid(p2, 0x201, 2, false, true);
+        sched.pmt_add_active_pmt(0, p2);
+        sched.start_pmt(p2);
+        sched.send_pmt_to_cas(0, p2);
+        assert!(
+            sched.pmt(p2).unwrap().ca_mask != 0,
+            "p2 accepted after evicting deferred leave of p1"
+        );
+        assert!(
+            cam.lock()
+                .unwrap()
+                .programs()
+                .programs()
+                .iter()
+                .any(|p| p.number() == 200),
+            "FakeCam now descrambles SID 200"
+        );
     }
 }

@@ -214,6 +214,11 @@ pub struct DdciDevice {
     pub emm_pids: BTreeSet<(u16, u16)>,
     /// Monotonic mapped ECM packet total per host adapter for `cam_stuck` input gating.
     pub adapter_ecm_pkts: BTreeMap<u16, u64>,
+    /// Smoothed live CI input bitrate (bits/s) for `--ca-balance bw`.
+    pub tx_bps: u64,
+    tx_window_bytes: u64,
+    tx_window_start_ms: u64,
+    tx_last_ms: u64,
     pub fifo: Fifo,
 }
 
@@ -244,8 +249,65 @@ impl DdciDevice {
             mapping: BTreeMap::new(),
             emm_pids: BTreeSet::new(),
             adapter_ecm_pkts: BTreeMap::new(),
+            tx_bps: 0,
+            tx_window_bytes: 0,
+            tx_window_start_ms: 0,
+            tx_last_ms: 0,
             fifo: Fifo::new(DDCI_BUFFER),
         }
+    }
+
+    /// Updates the rolling 1 s CI input bitrate estimate from written payload bytes.
+    pub fn record_tx_bytes(&mut self, bytes: usize, now_ms: u64) {
+        if bytes == 0 {
+            return;
+        }
+        let added = bytes as u64;
+        if self.tx_window_start_ms == 0 || now_ms < self.tx_window_start_ms {
+            self.tx_window_start_ms = now_ms;
+            self.tx_window_bytes = added;
+            self.tx_last_ms = now_ms;
+            return;
+        }
+        self.tx_window_bytes = self.tx_window_bytes.saturating_add(added);
+        self.tx_last_ms = now_ms;
+        let elapsed = now_ms.saturating_sub(self.tx_window_start_ms);
+        if elapsed >= 1000 {
+            let sample = self.tx_window_bytes.saturating_mul(8_000) / elapsed;
+            self.tx_bps = if self.tx_bps == 0 {
+                sample
+            } else {
+                (self.tx_bps / 2).saturating_add(sample / 2)
+            };
+            self.tx_window_bytes = 0;
+            self.tx_window_start_ms = now_ms;
+        }
+    }
+
+    /// Live CI input bitrate (bits/s), decaying to 0 when idle or empty.
+    pub fn effective_tx_bps(&self, now_ms: u64) -> u64 {
+        if self.channels <= 0
+            || self.tx_last_ms == 0
+            || now_ms.saturating_sub(self.tx_last_ms) >= 2_000
+        {
+            return 0;
+        }
+        if self.tx_bps > 0 {
+            self.tx_bps
+        } else {
+            self.tx_window_bytes.saturating_mul(8)
+        }
+    }
+
+    fn reset_tx_bps(&mut self) {
+        self.tx_bps = 0;
+        self.tx_window_bytes = 0;
+        self.tx_window_start_ms = 0;
+        self.tx_last_ms = 0;
+    }
+
+    fn has_adapter_mapping(&self, ad: u16) -> bool {
+        self.mapping.values().any(|m| m.ad == ad && m.rewrite)
     }
 
     /// `memset(&d->pmt, -1)`: every slot unused.
@@ -402,6 +464,18 @@ pub trait CiWriter {
     }
 }
 
+/// Multi-CAM DDCI selection strategy (`--ca-balance`, DEV-305).
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub enum CamBalancePolicy {
+    /// C++ default: fewest active channels (`min d.channels`).
+    #[default]
+    Slots,
+    /// Lowest live CI input bitrate (`effective_tx_bps`), tie-breaking on fewest channels.
+    Bandwidth,
+    /// Prefer a non-full CAM already serving the host adapter, else most-loaded non-full CAM.
+    Pack,
+}
+
 /// All DDCI devices plus the global state ddci.cpp shares with the rest of C++.
 pub struct Ddci {
     /// `ddci_devices[]`, by adapter index.
@@ -423,6 +497,8 @@ pub struct Ddci {
     pub now_unix: Option<u64>,
     /// `--cam-ecm-trace` (diag-log); `None` adds one branch per mapped packet.
     pub table_trace: Option<TableTrace>,
+    /// Multi-CAM selection policy (`--ca-balance`).
+    pub balance_policy: CamBalancePolicy,
     sync_version: u64,
 }
 
@@ -446,6 +522,7 @@ impl Ddci {
             now_ms: 0,
             now_unix: None,
             table_trace: None,
+            balance_policy: CamBalancePolicy::Slots,
             sync_version: 1,
         }
     }
@@ -964,9 +1041,9 @@ impl Ddci {
         Ok(c)
     }
 
-    /// `find_ddci_for_pmt`: the least used ready candidate, the first on a tie.
+    /// `find_ddci_for_pmt`: picks a ready non-full candidate according to `balance_policy`.
     fn find_ddci_for_pmt(&self, c: &Channel, pmt: &Program) -> Result<i32, TablesResult> {
-        let mut best: Option<(i32, i32)> = None;
+        let mut best: Option<(i32, i32, (u64, i32))> = None;
         let (mut saw_full, mut saw_initializing) = (false, false);
         for &cand in &c.ddci {
             let Some(d) = self.get_ddci(i32::from(cand)) else {
@@ -991,17 +1068,39 @@ impl Ddci {
                 saw_initializing = true;
                 continue;
             }
-            if best.is_none_or(|(_, n)| d.channels < n) {
-                best = Some((i32::from(cand), d.channels));
+            let score = match self.balance_policy {
+                CamBalancePolicy::Slots => (0u64, d.channels),
+                CamBalancePolicy::Bandwidth => (d.effective_tx_bps(self.now_ms), d.channels),
+                CamBalancePolicy::Pack => {
+                    let same_ad = u64::from(!d.has_adapter_mapping(pmt.adapter));
+                    (same_ad, -d.channels)
+                }
+            };
+            if best.is_none_or(|(_, _, best_score)| score < best_score) {
+                best = Some((i32::from(cand), d.channels, score));
             }
         }
         match best {
-            Some((id, channels)) => {
-                ms_log::log!(
-                    "find_ddci_for_pmt: Using DDCI {}, running {} channels",
-                    id,
-                    channels
-                );
+            Some((id, channels, score)) => {
+                match self.balance_policy {
+                    CamBalancePolicy::Slots => ms_log::log!(
+                        "find_ddci_for_pmt: Using DDCI {}, running {} channels",
+                        id,
+                        channels
+                    ),
+                    CamBalancePolicy::Bandwidth => ms_log::log!(
+                        "find_ddci_for_pmt: Using DDCI {}, running {} channels (policy=bw, tx_bps={})",
+                        id,
+                        channels,
+                        score.0
+                    ),
+                    CamBalancePolicy::Pack => ms_log::log!(
+                        "find_ddci_for_pmt: Using DDCI {}, running {} channels (policy=pack, same_ad={})",
+                        id,
+                        channels,
+                        score.0 == 0
+                    ),
+                }
                 Ok(id)
             }
             None => {
@@ -1308,6 +1407,9 @@ impl Ddci {
                         if d.channels > 0 {
                             d.channels -= 1;
                         }
+                        if d.channels == 0 {
+                            d.reset_tx_bps();
+                        }
                         d.bump_versions();
                         d.psi_changed = true;
                     }
@@ -1343,6 +1445,9 @@ impl Ddci {
         if was_registered {
             if d.channels > 0 {
                 d.channels -= 1;
+            }
+            if d.channels == 0 {
+                d.reset_tx_bps();
             }
             d.psi_changed = true;
             self.sync_version = self.sync_version.wrapping_add(1);
@@ -1900,6 +2005,10 @@ impl Ddci {
         if !psi.is_empty() {
             data.extend_from_slice(&psi);
         }
+        let now_ms = self.now_ms;
+        if let Some(d) = self.devices.get_mut(&dev) {
+            d.record_tx_bytes(data.len(), now_ms);
+        }
         Some(PreparedDdciWrite {
             dev_id: maps.dev_id,
             data,
@@ -2097,6 +2206,10 @@ impl Ddci {
             }
             iov.push(&null_tail);
             let bytes: usize = iov.iter().map(|s| s.len()).sum();
+            let now_ms = self.now_ms;
+            if let Some(d) = self.devices.get_mut(&dev) {
+                d.record_tx_bytes(bytes, now_ms);
+            }
             ms_log::debugm_hot!(
                 "writing {} bytes to DDCI device {}, fd {}, sock {}",
                 bytes,

@@ -264,6 +264,22 @@ pub trait CaSink {
     fn accepts_service(&self, _service: &CaService) -> bool {
         true
     }
+    /// Flushes expired deferred policy actions (e.g. lazy leaves); returns flushed count.
+    fn flush_expired(&mut self) -> usize {
+        0
+    }
+    /// Flushes deferred policy actions belonging to `aid` (on adapter close/retune).
+    fn flush_adapter(&mut self, _aid: usize) -> usize {
+        0
+    }
+    /// Flushes all deferred policy actions (on shutdown/reset).
+    fn flush_all(&mut self) -> usize {
+        0
+    }
+    /// Drops a deferred leave for `(pmt_id, generation)` already released by the CA.
+    fn drop_pending(&mut self, _pmt_id: usize, _generation: u64) -> bool {
+        false
+    }
 }
 
 /// PMT slots, filter slots and registered CAs.
@@ -1256,7 +1272,9 @@ impl Scheduler {
         if slot >= self.pmt.ca.len() {
             return;
         }
-        self.pmt.ca[slot] = None;
+        if let Some(mut sink) = self.pmt.ca[slot].take() {
+            let _ = sink.flush_all();
+        }
         let mask = 1u64 << slot;
         let mut changed = false;
         for adapter in self.adapters.iter_mut().flatten() {
@@ -1274,6 +1292,54 @@ impl Scheduler {
                 pmt.ca_registered_mask &= !mask;
             }
         }
+    }
+
+    /// Expires deferred `CaSink` policy actions (e.g. lazy leaves); returns flushed count.
+    pub fn tick_ca_policies(&mut self) -> usize {
+        let mut flushed = 0;
+        for sink in self.pmt.ca.iter_mut().flatten() {
+            flushed += sink.flush_expired();
+        }
+        if flushed > 0 {
+            self.bump_sync_version();
+        }
+        flushed
+    }
+
+    /// Flushes deferred `CaSink` policy actions for `aid` (adapter close or retune).
+    pub fn flush_ca_policies_for_adapter(&mut self, aid: usize) -> usize {
+        let mut flushed = 0;
+        for sink in self.pmt.ca.iter_mut().flatten() {
+            flushed += sink.flush_adapter(aid);
+        }
+        if flushed > 0 {
+            self.bump_sync_version();
+        }
+        flushed
+    }
+
+    /// Flushes all deferred `CaSink` policy actions across every registered CA.
+    pub fn flush_ca_policies(&mut self) -> usize {
+        let mut flushed = 0;
+        for sink in self.pmt.ca.iter_mut().flatten() {
+            flushed += sink.flush_all();
+        }
+        if flushed > 0 {
+            self.bump_sync_version();
+        }
+        flushed
+    }
+
+    /// Drops a deferred leave on `ca_id` whose `(pmt_id, generation)` the CA already released.
+    pub fn drop_ca_policy_pending(&mut self, ca_id: i32, pmt_id: usize, generation: u64) -> bool {
+        let Ok(slot) = usize::try_from(ca_id) else {
+            return false;
+        };
+        self.pmt
+            .ca
+            .get_mut(slot)
+            .and_then(Option::as_mut)
+            .is_some_and(|sink| sink.drop_pending(pmt_id, generation))
     }
 
     /// Lets CA `ca` handle the adapter once its `ca_init_dev` accepted it
@@ -1966,6 +2032,9 @@ impl Scheduler {
     /// Caches the PMTs and drops non-permanent filters (`clear_pmt_for_adapter`).
     pub fn clear_pmt_for_adapter(&mut self, aid: i32) {
         self.cache_pmts_for_adapter(aid);
+        if let Ok(index) = usize::try_from(aid) {
+            let _ = self.flush_ca_policies_for_adapter(index);
+        }
         let permanent: Vec<i32> = self
             .pmt
             .filters

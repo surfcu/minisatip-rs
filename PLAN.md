@@ -223,7 +223,11 @@ Each milestone lists exit criteria. Tick only when all criteria hold.
 ### M10 — Experimental + improvements
 - [ ] CI+ validated on real CI+ CAMs (port done behind `ci-plus`; experimental,
   needs external testers)
-- [ ] New CA policies (bandwidth balancing, pre-packing) as documented deviations
+- [x] New CA policies (lazy leave with hysteresis, rejoin debounce, multi-CAM bandwidth
+  balancing & same-adapter packing) as documented opt-in deviations (`DEV-305`:
+  `--ca-lazy-leave seconds`, `--ca-rejoin-debounce ms`, `--ca-balance slots|bw|pack`, all
+  off / C++-default by default; `ms_sched::ca_policy::PolicySink` on the `CaSink` hook +
+  `Ddci::balance_policy` with live smoothed `tx_bps`)
 - [x] Opt-in Step 3 `--cam-recovery` escalation (`--cam-recovery-reset`, `DEV-303`: `ioctl(CA_RESET)` on the affected CI slot
   only, after Step 1 CAPMT re-send `#88` and Step 2 per-service silent leave/rejoin `#94`
   both fail to clear scrambled output): gated on input-healthy `cam_stuck` confirmation
@@ -453,11 +457,12 @@ Unvalidated rows must be called out in release notes.
 
 - **Current milestone:** M9 (parity hardening). M0–M8 items are in place; the open exit
   criteria are listed below.
-- **Deployed (2026-10-24, updated 2026-11-24):** minisatip-rs replaces the C++ build on both boxes.
-  - Both the main box (8 DVB-S2 tuners, DuoFlex CI) and the enigma2 box (armv7, `-E` and
-    `diag-log`, no CAM on that box) run `main` (`2c7ccbd`) with all M9 parity/review fixes below.
+- **Deployed (2026-10-24, updated 2026-12-01):** minisatip-rs replaces the C++ build on both boxes.
+  - The main box (8 DVB-S2 tuners, DuoFlex CI) is live-running `rs/ddci-idle-edge-writer`
+    (`aebb474`, `DEV-304`, with `2c7ccbd` kept for rollback); the enigma2 box (armv7, `-E` and
+    `diag-log`, no CAM on that box) runs `main` (`2c7ccbd`) with all M9 parity/review fixes below.
   - Logs from both boxes and tvheadend go to a central Loki/Grafana host.
-- **Last session (2026-12-01, post-soak audit, GPL 2.0 license switch & Harness/FakeCAM hygiene):** on `rs/harness-fakecam-hygiene` (stacked on `docs/soak-complete-and-license`):
+- **Last session (2026-12-01/02, post-soak audit, GPL 2.0 switch, `#36` Phase C, `#1558`, `DEV-303`–`DEV-305`):** local branch stack through `rs/ca-policies` (stacked on `main` `2c7ccbd`):
   - Audited and marked the M9 7-day standard-mix soak complete on `main` (`2c7ccbd`, 7.89 wall days
     across both boxes; 0 panics, 0 software restarts, 0 `minisatip-rs` error/warn lines, 0/72,386
     leaked idle PIDs/FDs, 0 `#63` CAM locks, 0/64,952 zero-EMM windows; see "Soak").
@@ -501,7 +506,17 @@ Unvalidated rows must be called out in release notes.
     Idle-Edge per-CI writer thread (`CI_wr_<aid>`, `DEV-304`): single `DdciHub` lock per tuner
     batch, 1 MiB bounded queue with oldest-batch eviction, `6,016` B / `1.5 ms` micro-coalescing
     and `48,128` B (`256 × 188`) single-slice contiguous writes, idle-edge-only `0x1FFF` null
-    flushing, and `poll(POLLOUT)` short-write/`EAGAIN` retry (`200 ms` stall cap).
+    flushing, and `poll(POLLOUT)` short-write/`EAGAIN` retry (`200 ms` stall cap). Hardware-verified
+    live on the main box DuoFlex CI (`aebb474`, left running): 0 scrambled after clear, 0 CC errors,
+    0 `write incomplete`/`write queue full`/`ci_decrypt` errors across steady, 3-transponder,
+    same-mux zap, and ~186 kbps audio-only `#1437` trigger streams.
+  - Implemented opt-in M10 `CaSink` & multi-CAM DDCI selection policies (`rs/ca-policies`,
+    `DEV-305`): `--ca-lazy-leave seconds` (`PolicySink` deferred leave with in-place rescue,
+    capacity-pressure eviction preferring CAID overlap → same adapter → oldest, retune/close
+    flush, `Notice::Released` cleanup, and CI-adapter bypass on `DvbcaSink` when fronted by
+    `DdciSink`), `--ca-rejoin-debounce ms` (1024-entry capped per-`(adapter, sid)` post-leave
+    debounce), and `--ca-balance slots|bw|pack` (smoothed 1 s `DdciDevice::tx_bps` balancing
+    with 2 s idle decay, and same-adapter CAT/EMM affinity + active-CAM consolidation).
 - **Prior session (2026-11-23/24, pre-soak M10 batch):** merged to `main` (`2c7ccbd`) and deployed:
   - `V-01`–`V-14` Rust port fixes (mipsel `CA_RESET`/`CA_GET_SLOT_INFO` ioctls, SRT lock order,
     non-destructive PMT parse order, `-e`-disabled slot preservation, bounded `satipc` RTSP/TCP

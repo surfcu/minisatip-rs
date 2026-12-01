@@ -1748,3 +1748,133 @@ fn prepare_ts_write_packs_contiguous_payload_without_per_batch_null_tail() {
     assert_eq!(pid_from_ts(&ad.buf), 0x1FFF);
     assert_eq!(pid_from_ts(&ad.buf[2 * 188..]), 0x1FFF);
 }
+
+#[test]
+fn multi_cam_balance_bandwidth_picks_lower_bitrate_cam_and_decays_idle() {
+    use ms_ca_drivers::ddci::{CamBalancePolicy, CamInfo};
+
+    let mut x = Ddci::new();
+    x.balance_policy = CamBalancePolicy::Bandwidth;
+    for a in [1, 2, 3, 8, 9] {
+        x.create_adapter(a);
+    }
+    for dev in [8usize, 9] {
+        let mut d = DdciDevice::new(dev as i32, 3);
+        d.clear_slots();
+        x.devices.insert(dev, d);
+        x.cams.insert(
+            dev,
+            CamInfo {
+                initialized: true,
+                enabled: true,
+                ..CamInfo::default()
+            },
+        );
+        x.add_caid_mask(dev, 0x0100, 0xFFFF);
+    }
+
+    let mut t = ProgramTable::new();
+    // Place 1 high-bitrate UHD channel on CAM 8 and 2 tiny channels on CAM 9.
+    let p_uhd = create_pmt(&mut t, 1, 1001, 601, 602, 0x0100, 0x0501);
+    let p_sd1 = create_pmt(&mut t, 2, 1002, 701, 702, 0x0100, 0x0502);
+    let p_sd2 = create_pmt(&mut t, 2, 1003, 711, 712, 0x0100, 0x0503);
+    assert_eq!(x.process_pmt(1, &prog(&t, p_uhd), false), TablesResult::Ok);
+    assert_eq!(x.process_pmt(2, &prog(&t, p_sd1), false), TablesResult::Ok);
+    // Simulate heavy 24 Mbps traffic on CAM 8 (3 MB/s) vs 2 Mbps on CAM 9 (250 KB/s).
+    x.now_ms = 1_000;
+    x.devices
+        .get_mut(&8)
+        .unwrap()
+        .record_tx_bytes(1_500_000, 1_000);
+    x.devices
+        .get_mut(&9)
+        .unwrap()
+        .record_tx_bytes(125_000, 1_000);
+    x.now_ms = 2_000;
+    x.devices
+        .get_mut(&8)
+        .unwrap()
+        .record_tx_bytes(1_500_000, 2_000);
+    x.devices
+        .get_mut(&9)
+        .unwrap()
+        .record_tx_bytes(125_000, 2_000);
+    assert!(x.devices[&8].effective_tx_bps(2_000) > x.devices[&9].effective_tx_bps(2_000));
+
+    // Despite CAM 8 and CAM 9 both having 1 channel, Bandwidth picks CAM 9 (2 Mbps < 24 Mbps).
+    assert_eq!(x.process_pmt(2, &prog(&t, p_sd2), false), TablesResult::Ok);
+    assert_eq!(x.devices[&9].channels, 2);
+    assert_eq!(x.devices[&8].channels, 1);
+
+    // Even with CAM 9 at 2 channels vs CAM 8 at 1 channel, a 4th channel still prefers CAM 9 (lower bps)!
+    let p_next = create_pmt(&mut t, 3, 1004, 801, 802, 0x0100, 0x0504);
+    assert_eq!(x.process_pmt(3, &prog(&t, p_next), false), TablesResult::Ok);
+    assert_eq!(
+        x.devices[&9].channels, 3,
+        "lower-bitrate CAM 9 chosen over 24 Mbps CAM 8"
+    );
+
+    // Once idle for >= 2 s, tx_bps decays to 0 so selection falls back to channel count.
+    assert_eq!(x.devices[&8].effective_tx_bps(4_000), 0);
+}
+
+#[test]
+fn multi_cam_balance_pack_prefers_same_adapter_and_consolidates_before_spilling() {
+    use ms_ca_drivers::ddci::{CamBalancePolicy, CamInfo};
+
+    let mut x = Ddci::new();
+    x.balance_policy = CamBalancePolicy::Pack;
+    for a in [1, 2, 3, 8, 9] {
+        x.create_adapter(a);
+    }
+    for dev in [8usize, 9] {
+        let mut d = DdciDevice::new(dev as i32, 2);
+        d.clear_slots();
+        x.devices.insert(dev, d);
+        x.cams.insert(
+            dev,
+            CamInfo {
+                initialized: true,
+                enabled: true,
+                ..CamInfo::default()
+            },
+        );
+        x.add_caid_mask(dev, 0x0100, 0xFFFF);
+    }
+
+    let mut t = ProgramTable::new();
+    let p1 = create_pmt(&mut t, 1, 2001, 601, 602, 0x0100, 0x0501);
+    let p2 = create_pmt(&mut t, 2, 2002, 701, 702, 0x0100, 0x0502);
+    let p3 = create_pmt(&mut t, 3, 2003, 801, 802, 0x0100, 0x0503);
+
+    // First service lands on CAM 8; second service consolidates onto CAM 8 (keeping CAM 9 idle).
+    assert_eq!(x.process_pmt(1, &prog(&t, p1), false), TablesResult::Ok);
+    assert_eq!(x.devices[&8].channels, 1);
+    assert_eq!(x.devices[&9].channels, 0);
+
+    assert_eq!(x.process_pmt(2, &prog(&t, p2), false), TablesResult::Ok);
+    assert_eq!(
+        x.devices[&8].channels, 2,
+        "Pack consolidates onto active CAM 8"
+    );
+    assert_eq!(x.devices[&9].channels, 0, "CAM 9 stays idle");
+
+    // CAM 8 is now full (2/2), so the 3rd service spills cleanly to CAM 9.
+    assert_eq!(x.process_pmt(3, &prog(&t, p3), false), TablesResult::Ok);
+    assert_eq!(
+        x.devices[&9].channels, 1,
+        "spills to CAM 9 once CAM 8 is full"
+    );
+
+    // Free one slot on CAM 8 while keeping adapter 1 on CAM 8 and adapter 3 on CAM 9:
+    // a new service on adapter 3 picks CAM 9 (same-adapter CAT/EMM affinity).
+    x.del_pmt(2, &prog(&t, p2));
+    assert_eq!(x.devices[&8].channels, 1);
+    assert_eq!(x.devices[&9].channels, 1);
+    let p4 = create_pmt(&mut t, 3, 2004, 811, 812, 0x0100, 0x0504);
+    assert_eq!(x.process_pmt(3, &prog(&t, p4), false), TablesResult::Ok);
+    assert_eq!(
+        x.devices[&9].channels, 2,
+        "same-adapter affinity routes adapter 3 service onto CAM 9"
+    );
+}
