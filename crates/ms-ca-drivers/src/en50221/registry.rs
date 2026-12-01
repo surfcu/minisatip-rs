@@ -37,6 +37,8 @@ pub struct CaRegistry {
     cam_recovery_ms: i64,
     /// Zap guard of `--cam-recovery`, applied to every slot (on unless `--cam-recovery-no-zap-guard`).
     cam_recovery_zap_guard: bool,
+    /// Opt-in Step 3 (`--cam-recovery-reset`), applied to every slot (off by default).
+    cam_recovery_reset: bool,
 }
 
 fn index(i: i32) -> Option<usize> {
@@ -57,6 +59,7 @@ impl CaRegistry {
             apdu_sink: None,
             cam_recovery_ms: 0,
             cam_recovery_zap_guard: true,
+            cam_recovery_reset: false,
         }
     }
 
@@ -113,6 +116,14 @@ impl CaRegistry {
         }
     }
 
+    /// Enables or disables opt-in Step 3 `--cam-recovery-reset` for every slot.
+    pub fn set_cam_recovery_reset(&mut self, on: bool) {
+        self.cam_recovery_reset = on;
+        for dev in self.iter_mut() {
+            dev.cam_recovery_reset = on;
+        }
+    }
+
     pub fn get(&self, i: i32) -> Option<&CaDevice> {
         self.devices.get(index(i)?)?.as_ref()
     }
@@ -128,12 +139,14 @@ impl CaRegistry {
         let unsolicited = self.unsolicited_mmi;
         let cam_recovery = self.cam_recovery_ms;
         let zap_guard = self.cam_recovery_zap_guard;
+        let reset = self.cam_recovery_reset;
         let dev = self.devices[i].get_or_insert_with(|| CaDevice::new(i, clock));
         dev.recovery_timeout_ms = recovery;
         dev.unsolicited_mmi = unsolicited;
         dev.snapshot_paths = self.snapshot_paths.clone();
         dev.cam_recovery_timeout_ms = cam_recovery;
         dev.cam_recovery_zap_guard = zap_guard;
+        dev.cam_recovery_reset = reset;
         if dev.apdu_sink.is_none() {
             dev.apdu_sink = self.apdu_sink.clone();
         }
@@ -162,6 +175,7 @@ impl CaRegistry {
         dev.recovery_timeout_ms = self.ci_plus_recovery_ms;
         dev.cam_recovery_timeout_ms = self.cam_recovery_ms;
         dev.cam_recovery_zap_guard = self.cam_recovery_zap_guard;
+        dev.cam_recovery_reset = self.cam_recovery_reset;
         self.devices[i] = Some(dev);
     }
 

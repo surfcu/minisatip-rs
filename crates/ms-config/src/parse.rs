@@ -73,6 +73,7 @@ enum OptId {
     CiPlusRecovery,
     CamRecovery,
     CamRecoveryNoZapGuard,
+    CamRecoveryReset,
     CaPin,
     Ipv6,
     NoPidsAll,
@@ -515,6 +516,12 @@ const OPTIONS: &[OptSpec] = &[
         short: None,
         kind: ArgKind::None,
         id: OptId::CamRecoveryNoZapGuard,
+    },
+    OptSpec {
+        long: "cam-recovery-reset",
+        short: None,
+        kind: ArgKind::None,
+        id: OptId::CamRecoveryReset,
     },
     OptSpec {
         long: "ca-channels",
@@ -1028,6 +1035,7 @@ impl Parser<'_> {
                 self.opts.cam_recovery = parse_int(value, 0).max(0);
             }
             OptId::CamRecoveryNoZapGuard => self.opts.cam_recovery_no_zap_guard = true,
+            OptId::CamRecoveryReset => self.opts.cam_recovery_reset = true,
             OptId::CaChannels => self.parse_ca_channels(value),
             OptId::HwDescrambler => self.opts.hw_descrambler = true,
             OptId::SdtCharset => {

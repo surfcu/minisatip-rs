@@ -57,6 +57,12 @@ Details are in [docs/hardware-matrix.md](docs/hardware-matrix.md).
   after the CAPMT join. A window counts as stuck only with at least 1000 scrambled ES
   packets, so very low-rate services (for example a 64 kbit/s audio-only service) do
   not trigger it, and a SID on more than one PMT of the CAM is excluded.
+- With `--cam-recovery`, `--cam-recovery-reset` (off by default, every build; DEV-303)
+  escalates confirmed input-healthy `cam_stuck` / `cam_single_stuck` episodes to a
+  single-slot `CA_RESET` (releasing and re-offering only that slot's PMTs without
+  disturbing FTA or other CI slots), rate-limited with persistent per-slot exponential
+  backoff (`30m → 1h → 2h → 4h` cap) that decays only after `2×cooldown` sustained
+  post-ready clean descrambling.
 - The runtime drives `ms_ca::CaDevice` directly, one PMT at a time as the scheduler offers
   and removes it (the C++ event-driven path); there are no alternative CA policies yet (M10).
 - Netceiver is parked (PLAN §3): the `ms-tuner` backend exists but the binary does

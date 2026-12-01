@@ -317,6 +317,12 @@ pub struct CaDevice {
     pub cam_recovery_last: i64,
     /// Zap guard: a CAPMT change clears the arming state (off with `--cam-recovery-no-zap-guard`).
     pub cam_recovery_zap_guard: bool,
+    /// Opt-in Step 3 (`--cam-recovery-reset`): escalate confirmed stuck alerts to single-slot `CA_RESET`.
+    pub cam_recovery_reset: bool,
+    /// Timestamp of the last Step 3 single-slot reset; survives `teardown` (ms; -1 none).
+    pub cam_reset_last_ms: i64,
+    /// Consecutive Step 3 resets without sustained post-reset clean recovery; survives `teardown`.
+    pub cam_reset_backoff_level: u32,
     /// Time of the last CAPMT change the guard saw (ms; -1 none).
     pub cam_recovery_changed: i64,
     /// A recovery fired: the worker re-sends this slot's CAPMTs ([`Self::take_cam_recovery`]).
@@ -408,6 +414,9 @@ impl CaDevice {
             cam_recovery_ok: false,
             cam_recovery_last: -1,
             cam_recovery_zap_guard: true,
+            cam_recovery_reset: false,
+            cam_reset_last_ms: -1,
+            cam_reset_backoff_level: 0,
             cam_recovery_changed: -1,
             cam_recovery_due: false,
             cam_recovery_services: BTreeMap::new(),
@@ -1410,6 +1419,7 @@ impl CaDevice {
             self.cam_stuck_episode_alerted = false;
             self.cam_single_stuck_episode_alerted = false;
             self.latched_regression = None;
+            self.maybe_decay_cam_reset_backoff(start, now);
             // A window that starts before the last CAPMT change does not re-arm.
             let after_change = self.cam_recovery_changed < 0
                 || start >= self.cam_recovery_changed + CAM_RECOVERY_LAG_MS;
@@ -1675,8 +1685,11 @@ impl CaDevice {
         };
         let in_join = start >= joined;
         let clean_in_join = clean_1000 && in_join;
-        if clean_in_join && let Some(tp) = tp_key {
-            self.record_known_good(tp, sid, now);
+        if clean_in_join {
+            self.maybe_decay_cam_reset_backoff(start, now);
+            if let Some(tp) = tp_key {
+                self.record_known_good(tp, sid, now);
+            }
         }
         let Some(run) = self.cam_recovery_services.get_mut(&sid) else {
             return;
@@ -1960,6 +1973,7 @@ impl CaDevice {
                 detail
             );
             self.report_state("cam_stuck");
+            self.maybe_cam_recovery_reset("cam_stuck", &detail, now);
             return;
         }
 
@@ -1994,6 +2008,64 @@ impl CaDevice {
             detail
         );
         self.report_state("cam_single_stuck");
+        self.maybe_cam_recovery_reset("cam_single_stuck", &detail, now);
+    }
+
+    /// Current exponential backoff cooldown (ms) for Step 3 `--cam-recovery-reset`.
+    pub fn cam_reset_cooldown_ms(&self) -> i64 {
+        if self.cam_reset_backoff_level == 0 {
+            return 0;
+        }
+        let shift = (self.cam_reset_backoff_level - 1).min(CAM_RESET_MAX_SHIFT);
+        (CAM_RESET_BASE_COOLDOWN_MS << shift).min(CAM_RESET_MAX_COOLDOWN_MS)
+    }
+
+    fn maybe_decay_cam_reset_backoff(&mut self, start: i64, now: i64) {
+        if self.cam_reset_backoff_level == 0 || self.cam_reset_last_ms < 0 {
+            return;
+        }
+        if self.ready_since < 0 || start < self.ready_since + CAM_RECOVERY_LAG_MS {
+            return;
+        }
+        let decay_ms = self.cam_reset_cooldown_ms().saturating_mul(2);
+        if now - self.cam_reset_last_ms >= decay_ms {
+            self.cam_reset_backoff_level = 0;
+        }
+    }
+
+    fn maybe_cam_recovery_reset(&mut self, reason: &str, detail: &str, now: i64) {
+        if !self.cam_recovery_reset {
+            return;
+        }
+        let cooldown = self.cam_reset_cooldown_ms();
+        if self.cam_reset_last_ms >= 0 && now - self.cam_reset_last_ms < cooldown {
+            ms_log::log!(
+                "CA {}: cam_recovery_reset held ({}s/{}s backoff_level={}, reason={}): [{}]",
+                self.id,
+                now.saturating_sub(self.cam_reset_last_ms) / 1000,
+                cooldown / 1000,
+                self.cam_reset_backoff_level,
+                reason,
+                detail
+            );
+            return;
+        }
+        self.cam_reset_last_ms = now;
+        self.cam_reset_backoff_level = self
+            .cam_reset_backoff_level
+            .saturating_add(1)
+            .min(CAM_RESET_MAX_SHIFT + 1);
+        let next_cooldown_s = self.cam_reset_cooldown_ms() / 1000;
+        ms_log::log!(
+            "CA {}: cam_recovery_reset (reason={}, backoff_level={}, next_cooldown={}s): [{}]; requesting single-slot CA_RESET",
+            self.id,
+            reason,
+            self.cam_reset_backoff_level,
+            next_cooldown_s,
+            detail
+        );
+        self.report_state("cam_recovery_reset");
+        self.request_close();
     }
 
     /// The CAPMT pmt ids queued by the silent path since the last call.
@@ -2052,6 +2124,10 @@ pub const CAM_RECOVERY_MIN_GAP_MS: i64 = 600_000;
 pub const CAM_RECOVERY_LAG_MS: i64 = 2_000;
 /// The silent per-service path needs at least this long a stuck run (ms).
 pub const SILENT_MIN_RUN_MS: i64 = 30_000;
+/// Base and maximum cooldowns (ms) for opt-in Step 3 `--cam-recovery-reset` (30m -> 1h -> 2h -> 4h).
+pub const CAM_RESET_BASE_COOLDOWN_MS: i64 = 30 * 60_000;
+pub const CAM_RESET_MAX_COOLDOWN_MS: i64 = 4 * 60 * 60_000;
+const CAM_RESET_MAX_SHIFT: u32 = 3;
 
 fn apdu_chain_len(mut data: &[u8]) -> usize {
     let total = data.len();

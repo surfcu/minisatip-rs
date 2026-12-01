@@ -75,3 +75,21 @@ fn usage_lists_the_zap_guard_flag() {
     let usage = ms_config::usage_text();
     assert!(usage.contains("--cam-recovery-no-zap-guard"), "{usage}");
 }
+
+#[test]
+fn cam_recovery_reset_is_opt_in_long_only_flag() {
+    assert!(
+        !parse_args(&[]).options.cam_recovery_reset,
+        "off by default"
+    );
+    let outcome = parse_args(&args(&["--cam-recovery", "45", "--cam-recovery-reset"]));
+    assert!(outcome.error.is_none(), "{:?}", outcome.error);
+    assert!(outcome.options.cam_recovery_reset);
+    assert_eq!(outcome.options.cam_recovery, 45);
+    let alone = parse_args(&args(&["--cam-recovery-reset"]));
+    assert!(alone.error.is_none(), "{:?}", alone.error);
+    assert!(alone.options.cam_recovery_reset);
+    assert_eq!(alone.options.cam_recovery, 0);
+    let usage = ms_config::usage_text();
+    assert!(usage.contains("--cam-recovery-reset"), "{usage}");
+}

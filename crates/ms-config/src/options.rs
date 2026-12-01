@@ -521,6 +521,8 @@ pub struct Options {
     pub cam_recovery: i32,
     /// `--cam-recovery-no-zap-guard`: a CAPMT change does not clear the arming state.
     pub cam_recovery_no_zap_guard: bool,
+    /// `--cam-recovery-reset`: escalate confirmed `cam_stuck`/`cam_single_stuck` to single-slot `CA_RESET`.
+    pub cam_recovery_reset: bool,
     /// `-h`/`--help` was requested; parsing stopped there.
     pub help: bool,
     /// `--version` was requested; parsing stopped there.
@@ -658,6 +660,7 @@ impl Default for Options {
             ci_plus_recovery: 0,
             cam_recovery: 0,
             cam_recovery_no_zap_guard: false,
+            cam_recovery_reset: false,
             help: false,
             version: false,
             unicable: Vec::new(),

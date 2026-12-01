@@ -224,15 +224,15 @@ Each milestone lists exit criteria. Tick only when all criteria hold.
 - [ ] CI+ validated on real CI+ CAMs (port done behind `ci-plus`; experimental,
   needs external testers)
 - [ ] New CA policies (bandwidth balancing, pre-packing) as documented deviations
-- [ ] Opt-in Step 3 `--cam-recovery` escalation (`ioctl(CA_RESET)` on the affected CI slot
+- [x] Opt-in Step 3 `--cam-recovery` escalation (`--cam-recovery-reset`, `DEV-303`: `ioctl(CA_RESET)` on the affected CI slot
   only, after Step 1 CAPMT re-send `#88` and Step 2 per-service silent leave/rejoin `#94`
   both fail to clear scrambled output): gated on input-healthy `cam_stuck` confirmation
   (`DEV-284`, or sustained `cam_single_stuck` after prior clear descrambling) and strictly
-  rate-limited with cooldown/exponential backoff so a genuinely unsubscribed channel
-  cannot reset-loop the CAM, while restarting a wedged CAM-internal EMM/entitlement
+  rate-limited with persistent per-slot exponential backoff (`30m → 1h → 2h → 4h` cap,
+  decaying after `2×cooldown` sustained post-ready clean) so a genuinely unsubscribed channel
+  or flaky CAM cannot reset-loop, while restarting a wedged CAM-internal EMM/entitlement
   service and letting `HostEvent::ReleasePmts` re-offer active PMTs without restarting
-  `minisatip-rs` or disturbing FTA/other-CA streams (recorded as a `DEV-xxx` row in
-  `docs/deviations.md`)
+  `minisatip-rs` or disturbing FTA/other-CA streams
 - [x] Fix DDCI mandatory `PID 1` (CAT) & `PID 20` (TDT/TOT) multi-PMT reference tracking
   and cross-adapter ownership/handover (`crates/ms-ca-drivers/src/ddci/mod.rs`
   `Ddci::process_pmt` / `del_pmt_mapping_table`, inherited from C++ `ddci.cpp:561-573`):
@@ -490,6 +490,13 @@ Unvalidated rows must be called out in release notes.
     `ready ... ms before switch` `LOGM` lines at parity switches, forwarded SDT service names
     (`SetServiceName`) and `start_pmt` stamp resets (`ResetStamps` via `Pmt::start_count`) from
     `ca.rs`, and ported `test_late_cw_counters` plus log/margin/unkeyed-silence unit tests.
+  - Added opt-in Step 3 `--cam-recovery-reset` single-slot `CA_RESET` escalation (`DEV-303`):
+    long-only flag off by default (`ms-config` + `DvbcaSettings` + `CaRegistry`/`CaDevice`),
+    escalating confirmed `cam_stuck` / `cam_single_stuck` to `request_close()` → `teardown()`
+    (`HostEvent::ReleasePmts`) → `registry.reconnect()` (`ioctl(CA_RESET)`) on the affected slot
+    only, with persistent per-slot exponential backoff (`30m → 1h → 2h → 4h` cap) decaying only
+    after `2×cooldown` sustained post-ready clean windows; verified with single-slot isolation,
+    backoff/decay, `cam_single_stuck`/unsubscribed-channel, and `--cam-recovery`-off unit tests.
 - **Prior session (2026-11-23/24, pre-soak M10 batch):** merged to `main` (`2c7ccbd`) and deployed:
   - `V-01`–`V-14` Rust port fixes (mipsel `CA_RESET`/`CA_GET_SLOT_INFO` ioctls, SRT lock order,
     non-destructive PMT parse order, `-e`-disabled slot preservation, bounded `satipc` RTSP/TCP
@@ -651,8 +658,8 @@ Unvalidated rows must be called out in release notes.
     comparison (Rust soak metrics captured; C++ baseline pending).
   - Second CI (adapter 9) once a CAM is in; test the enigma2 CI routing once a CAM
     is in that box.
-  - M10 follow-ups: `#1527` `enigma-ddci` decision, Step 3 `--cam-recovery` `CA_RESET` escalation,
-    and DDCI idle-edge writer evaluation.
+  - M10 follow-ups: `#1527` `enigma-ddci` decision, DDCI idle-edge writer evaluation, and new
+    `CaSink` policies.
 - **Blockers:** no SAT>IP server (M8 exit).
 - **CI+ (2026-10-24):** content control runs behind the `ci-plus` feature: a slot
   keeps CI+ when `{cert_dir}/root.pem` exists and `-C` was not given, and CI+ keys

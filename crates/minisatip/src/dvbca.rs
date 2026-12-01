@@ -42,6 +42,8 @@ pub struct DvbcaSettings {
     pub cam_recovery_ms: i64,
     /// Zap guard of `--cam-recovery`; off with `--cam-recovery-no-zap-guard`.
     pub cam_recovery_zap_guard: bool,
+    /// Opt-in Step 3 (`--cam-recovery-reset`): single-slot `CA_RESET` on confirmed stuck CAM.
+    pub cam_recovery_reset: bool,
     /// `--cam-menu-unsolicited`.
     unsolicited_mmi: UnsolicitedMmi,
     /// `--cam-menu-snapshot` paths.
@@ -74,6 +76,7 @@ impl Default for DvbcaSettings {
             apdu_sink: None,
             cam_recovery_ms: 0,
             cam_recovery_zap_guard: true,
+            cam_recovery_reset: false,
         }
     }
 }
@@ -111,6 +114,7 @@ impl DvbcaSettings {
         };
         settings.cam_recovery_ms = i64::from(opts.cam_recovery).max(0) * 1000;
         settings.cam_recovery_zap_guard = !opts.cam_recovery_no_zap_guard;
+        settings.cam_recovery_reset = opts.cam_recovery_reset;
         settings
     }
 
@@ -714,6 +718,7 @@ impl Worker {
         registry.set_apdu_sink(settings.apdu_sink.as_ref().map(|hook| hook.0.clone()));
         registry.set_cam_recovery_ms(settings.cam_recovery_ms);
         registry.set_cam_recovery_zap_guard(settings.cam_recovery_zap_guard);
+        registry.set_cam_recovery_reset(settings.cam_recovery_reset);
         for (id, pin) in &settings.pins {
             registry.device(*id).set_pin(pin.as_bytes());
         }
@@ -2512,6 +2517,8 @@ mod tests {
         worker: Worker,
         clock: Arc<ManualClock>,
         cam: Arc<Mutex<FakeCam>>,
+        rx: mpsc::Receiver<Notice>,
+        resets: Arc<Mutex<BTreeMap<String, usize>>>,
         hub: crate::ddci::DdciHub,
         sched: ms_sched::Scheduler,
         ca: crate::ca::CaRuntime,
@@ -2523,8 +2530,91 @@ mod tests {
         expected_seq: u64,
     }
 
+    /// Multi-slot fake CAM link that counts `CA_RESET` calls and resets its `FakeCam`.
+    struct CountingCamLink {
+        path: String,
+        cam: Arc<Mutex<FakeCam>>,
+        resets: Arc<Mutex<BTreeMap<String, usize>>>,
+        rx: VecDeque<Vec<u8>>,
+    }
+
+    impl CaLink for CountingCamLink {
+        fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+            let Some(msg) = self.rx.pop_front() else {
+                return Err(io::ErrorKind::WouldBlock.into());
+            };
+            buf[..msg.len()].copy_from_slice(&msg);
+            Ok(msg.len())
+        }
+
+        fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
+            if let Some(reply) = self.cam.lock().unwrap().handle_tpdu(buf) {
+                self.rx.push_back(reply);
+            }
+            Ok(buf.len())
+        }
+
+        fn reset(&mut self) -> io::Result<()> {
+            *self
+                .resets
+                .lock()
+                .unwrap()
+                .entry(self.path.clone())
+                .or_insert(0) += 1;
+            *self.cam.lock().unwrap() = FakeCam::new(
+                CamConfig::default(),
+                Arc::new(ms_fakecam::ManualClock::new(0)),
+            );
+            self.rx.clear();
+            Ok(())
+        }
+
+        fn slot_info(&mut self) -> io::Result<SlotInfo> {
+            Ok(SlotInfo {
+                kind: CA_CI_LINK,
+                flags: CA_CI_MODULE_PRESENT | CA_CI_MODULE_READY,
+            })
+        }
+
+        fn sleep_ms(&mut self, _: u32) {}
+    }
+
+    struct CountingCamOpener {
+        cams: BTreeMap<String, Arc<Mutex<FakeCam>>>,
+        resets: Arc<Mutex<BTreeMap<String, usize>>>,
+    }
+
+    impl CaOpener for CountingCamOpener {
+        fn open(&mut self, path: &str) -> io::Result<Box<dyn CaLink>> {
+            let cam = self
+                .cams
+                .entry(path.to_owned())
+                .or_insert_with(|| {
+                    Arc::new(Mutex::new(FakeCam::new(
+                        CamConfig::default(),
+                        Arc::new(ms_fakecam::ManualClock::new(0)),
+                    )))
+                })
+                .clone();
+            Ok(Box::new(CountingCamLink {
+                path: path.to_owned(),
+                cam,
+                resets: Arc::clone(&self.resets),
+                rx: VecDeque::new(),
+            }))
+        }
+
+        fn has_ciplus_root_cert(&self) -> bool {
+            false
+        }
+    }
+
     impl CamStuckRig {
         fn new(max_programs: usize) -> Self {
+            Self::with_reset(max_programs, false)
+        }
+
+        fn with_reset(max_programs: usize, cam_recovery_reset: bool) -> Self {
             use ms_ca_drivers::ddci::DdciDevice;
 
             struct NoTune;
@@ -2538,16 +2628,23 @@ mod tests {
                 CamConfig::default(),
                 Arc::new(ms_fakecam::ManualClock::new(0)),
             )));
+            let resets = Arc::new(Mutex::new(BTreeMap::new()));
+            let mut cams = BTreeMap::new();
+            cams.insert("/dev/dvb/adapter0/ca0".to_owned(), Arc::clone(&cam));
             let clock = Arc::new(ManualClock::new(0, 0));
-            let (tx, _rx) = mpsc::channel();
+            let (tx, rx) = mpsc::channel();
             let mut settings = DvbcaSettings {
                 cam_recovery_ms: 10_000,
+                cam_recovery_reset,
                 ..DvbcaSettings::default()
             };
             settings.channels.insert(0, (max_programs, 1, Vec::new()));
             let mut worker = Worker::new(
                 settings,
-                Box::new(CamOpener(Arc::clone(&cam))),
+                Box::new(CountingCamOpener {
+                    cams,
+                    resets: Arc::clone(&resets),
+                }),
                 clock.clone(),
                 tx,
             );
@@ -2575,6 +2672,7 @@ mod tests {
 
             let opts = ms_config::Options {
                 cam_recovery: 10,
+                cam_recovery_reset,
                 ..ms_config::Options::default()
             };
             let mut ca = crate::ca::CaRuntime::new(&opts);
@@ -2587,6 +2685,8 @@ mod tests {
                 worker,
                 clock,
                 cam,
+                rx,
+                resets,
                 hub,
                 sched,
                 ca,
@@ -2599,7 +2699,39 @@ mod tests {
             };
             // Advance past the 5-minute readiness floor unless a test checks under-5-min behavior.
             rig.advance_idle(360_000);
+            let _ = rig.drain_notices();
             rig
+        }
+
+        fn drain_notices(&self) -> Vec<Notice> {
+            let mut out = Vec::new();
+            while let Ok(notice) = self.rx.try_recv() {
+                out.push(notice);
+            }
+            out
+        }
+
+        fn reset_count(&self, path: &str) -> usize {
+            self.resets.lock().unwrap().get(path).copied().unwrap_or(0)
+        }
+
+        /// Runs `worker.service()` through teardown, reconnect, and handshake until `adapter` is ready.
+        fn service_until_ready(&mut self, adapter: i32) -> Vec<Notice> {
+            self.worker.service();
+            let mut notices = self.drain_notices();
+            for _ in 0..500 {
+                let up = self.worker.registry.get(adapter).is_some_and(|dev| {
+                    dev.state == CaState::Initialized && CaPmtSink::has_ca_session(dev)
+                });
+                if up {
+                    break;
+                }
+                self.clock.advance(50);
+                self.worker.service();
+                notices.extend(self.drain_notices());
+            }
+            self.ca.reanchor_ci_window_for_test(0, self.clock.tick_ms());
+            notices
         }
 
         /// Fast-forwards idle time while keeping the CI window baseline anchored at `now`.
@@ -4033,6 +4165,345 @@ mod tests {
             "must not downgrade-emit cam_single_stuck after cam_stuck already fired in this wedge"
         );
     }
+
+    #[test]
+    fn cam_recovery_reset_escalates_cam_stuck_to_single_slot_reset_and_isolates_other_slot() {
+        use ms_ca_drivers::en50221::CAM_RESET_BASE_COOLDOWN_MS;
+
+        // Default (`cam_recovery_reset = false`) never requests a close on `cam_stuck`.
+        let mut off_rig = CamStuckRig::with_reset(2, false);
+        off_rig.add_host_adapter(
+            4,
+            Some(sat_tp(1, 11_000_000, ms_tuner::Polarization::Horizontal)),
+            101,
+        );
+        off_rig.add_host_adapter(
+            5,
+            Some(sat_tp(1, 11_500_000, ms_tuner::Polarization::Vertical)),
+            202,
+        );
+        off_rig.add_service(0, 4, 10, 0x0101, 601, 1301);
+        off_rig.add_service(1, 5, 11, 0x0202, 701, 1401);
+        off_rig.step_window(&[(1301, 0, 20_000), (1401, 0, 20_000)]);
+        off_rig.step_window(&[(1301, 0, 20_000), (1401, 0, 20_000)]);
+        for _ in 0..6 {
+            off_rig.step_window(&[(1301, 25_000, 0), (1401, 25_000, 0)]);
+        }
+        assert!(
+            off_rig
+                .worker
+                .registry
+                .get(0)
+                .unwrap()
+                .cam_stuck_last_alert_ms
+                > 0
+        );
+        off_rig.worker.service();
+        let off_dev = off_rig.worker.registry.get(0).unwrap();
+        assert_eq!(off_dev.state, CaState::Initialized, "off by default");
+        assert_eq!(off_dev.cam_reset_backoff_level, 0);
+        assert_eq!(off_rig.reset_count("/dev/dvb/adapter0/ca0"), 1);
+
+        // Opt-in `--cam-recovery-reset`: escalates slot 0 only, releases its PMTs, and leaves slot 1 untouched.
+        let mut rig = CamStuckRig::with_reset(2, true);
+        rig.worker.handle(Request::Init(AdapterInfo::dvb(1, 1, 0)));
+        let _ = rig.service_until_ready(1);
+        let slot1_pmt = program_from_service(&CaService {
+            pmt_id: 20,
+            adapter: 1,
+            sid: 0x0303,
+            pmt_pid: 0x200,
+            ..CaService::default()
+        });
+        assert_eq!(rig.worker.add_pmt(slot1_pmt, false), TablesResult::Ok);
+        let _ = rig.drain_notices();
+
+        rig.add_host_adapter(
+            4,
+            Some(sat_tp(1, 11_000_000, ms_tuner::Polarization::Horizontal)),
+            101,
+        );
+        rig.add_host_adapter(
+            5,
+            Some(sat_tp(1, 11_500_000, ms_tuner::Polarization::Vertical)),
+            202,
+        );
+        rig.add_service(0, 4, 10, 0x0101, 601, 1301);
+        rig.add_service(1, 5, 11, 0x0202, 701, 1401);
+        rig.step_window(&[(1301, 0, 20_000), (1401, 0, 20_000)]);
+        rig.step_window(&[(1301, 0, 20_000), (1401, 0, 20_000)]);
+        for _ in 0..6 {
+            rig.step_window(&[(1301, 25_000, 0), (1401, 25_000, 0)]);
+        }
+
+        let reset_at = rig.clock.tick_ms();
+        {
+            let dev0 = rig.worker.registry.get(0).unwrap();
+            assert_eq!(dev0.cam_stuck_last_alert_ms, reset_at);
+            assert_eq!(dev0.cam_reset_last_ms, reset_at);
+            assert_eq!(dev0.cam_reset_backoff_level, 1);
+            assert_eq!(dev0.cam_reset_cooldown_ms(), CAM_RESET_BASE_COOLDOWN_MS);
+        }
+
+        // First service() tears down slot 0 and releases only slot 0's PMTs.
+        rig.worker.service();
+        let notices = rig.drain_notices();
+        let released: Vec<i32> = notices
+            .iter()
+            .filter_map(|n| match n {
+                Notice::Released(pmts) => Some(pmts.iter().map(|(id, _)| *id).collect::<Vec<_>>()),
+                _ => None,
+            })
+            .flatten()
+            .collect();
+        assert!(
+            released.contains(&10) && released.contains(&11),
+            "{released:?}"
+        );
+        assert!(!released.contains(&20), "slot 1 PMTs must stay untouched");
+        assert_eq!(
+            rig.worker.registry.get(0).unwrap().state,
+            CaState::Inactive,
+            "slot 0 tore down"
+        );
+        assert_eq!(
+            rig.worker.registry.get(1).unwrap().state,
+            CaState::Initialized,
+            "slot 1 remained active"
+        );
+        assert!(CaPmtSink::has_ca_session(
+            rig.worker.registry.get(1).unwrap()
+        ));
+
+        // Reconnect runs CA_RESET on slot 0 only and preserves persistent backoff across teardown.
+        let _ = rig.service_until_ready(0);
+        assert_eq!(rig.reset_count("/dev/dvb/adapter0/ca0"), 2);
+        assert_eq!(rig.reset_count("/dev/dvb/adapter1/ca0"), 1);
+        let dev0 = rig.worker.registry.get(0).unwrap();
+        assert_eq!(dev0.state, CaState::Initialized);
+        assert_eq!(dev0.cam_reset_backoff_level, 1);
+        assert_eq!(dev0.cam_reset_last_ms, reset_at);
+    }
+
+    #[test]
+    fn cam_recovery_reset_exponential_backoff_holds_caps_at_4h_and_decays_after_sustained_clean() {
+        use ms_ca_drivers::en50221::{CAM_RESET_BASE_COOLDOWN_MS, CAM_RESET_MAX_COOLDOWN_MS};
+
+        let mut rig = CamStuckRig::with_reset(2, true);
+        rig.add_host_adapter(
+            4,
+            Some(sat_tp(1, 11_000_000, ms_tuner::Polarization::Horizontal)),
+            101,
+        );
+        rig.add_host_adapter(
+            5,
+            Some(sat_tp(1, 11_500_000, ms_tuner::Polarization::Vertical)),
+            202,
+        );
+        rig.add_service(0, 4, 10, 0x0101, 601, 1301);
+        rig.add_service(1, 5, 11, 0x0202, 701, 1401);
+
+        let drive_wedge = |rig: &mut CamStuckRig| {
+            rig.step_window(&[(1301, 0, 20_000), (1401, 0, 20_000)]);
+            rig.step_window(&[(1301, 0, 20_000), (1401, 0, 20_000)]);
+            for _ in 0..6 {
+                rig.step_window(&[(1301, 25_000, 0), (1401, 25_000, 0)]);
+            }
+        };
+        let reconnect_and_reoffer = |rig: &mut CamStuckRig| {
+            let _ = rig.service_until_ready(0);
+            assert_eq!(
+                rig.worker.add_pmt(zap_program(10, 0x0101), false),
+                TablesResult::Ok
+            );
+            assert_eq!(
+                rig.worker.add_pmt(zap_program(11, 0x0202), false),
+                TablesResult::Ok
+            );
+        };
+
+        // Reset 1 -> level 1 (30m).
+        drive_wedge(&mut rig);
+        assert_eq!(
+            rig.worker.registry.get(0).unwrap().cam_reset_backoff_level,
+            1
+        );
+        assert_eq!(
+            rig.worker.registry.get(0).unwrap().cam_reset_cooldown_ms(),
+            CAM_RESET_BASE_COOLDOWN_MS
+        );
+        reconnect_and_reoffer(&mut rig);
+        assert_eq!(rig.reset_count("/dev/dvb/adapter0/ca0"), 2);
+
+        // Reset 2 after 35m (>= 30m) -> level 2 (1h).
+        rig.advance_idle(35 * 60_000);
+        drive_wedge(&mut rig);
+        assert_eq!(
+            rig.worker.registry.get(0).unwrap().cam_reset_backoff_level,
+            2
+        );
+        assert_eq!(
+            rig.worker.registry.get(0).unwrap().cam_reset_cooldown_ms(),
+            60 * 60_000
+        );
+        reconnect_and_reoffer(&mut rig);
+        assert_eq!(rig.reset_count("/dev/dvb/adapter0/ca0"), 3);
+
+        // Brief clean + wedge at +35m (< 1h level-2 cooldown): alert fires, reset is held and backoff does not decay.
+        rig.advance_idle(35 * 60_000);
+        drive_wedge(&mut rig);
+        rig.worker.service();
+        let dev0 = rig.worker.registry.get(0).unwrap();
+        assert_eq!(
+            dev0.state,
+            CaState::Initialized,
+            "reset held during 1h backoff"
+        );
+        assert_eq!(dev0.cam_reset_backoff_level, 2);
+        assert_eq!(rig.reset_count("/dev/dvb/adapter0/ca0"), 3);
+
+        // Advance past the remaining 1h cooldown (+35m -> +70m total): next cam_stuck alert triggers reset 3 -> level 3 (2h).
+        rig.advance_idle(35 * 60_000);
+        rig.step_window(&[(1301, 25_000, 0), (1401, 25_000, 0)]);
+        assert_eq!(
+            rig.worker.registry.get(0).unwrap().cam_reset_backoff_level,
+            3
+        );
+        assert_eq!(
+            rig.worker.registry.get(0).unwrap().cam_reset_cooldown_ms(),
+            2 * 60 * 60_000
+        );
+        reconnect_and_reoffer(&mut rig);
+        assert_eq!(rig.reset_count("/dev/dvb/adapter0/ca0"), 4);
+
+        // Reset 4 after 125m -> level 4 (4h cap).
+        rig.advance_idle(125 * 60_000);
+        drive_wedge(&mut rig);
+        assert_eq!(
+            rig.worker.registry.get(0).unwrap().cam_reset_backoff_level,
+            4
+        );
+        assert_eq!(
+            rig.worker.registry.get(0).unwrap().cam_reset_cooldown_ms(),
+            CAM_RESET_MAX_COOLDOWN_MS
+        );
+        reconnect_and_reoffer(&mut rig);
+        assert_eq!(rig.reset_count("/dev/dvb/adapter0/ca0"), 5);
+
+        // Reset 5 after 245m stays capped at level 4 (4h).
+        rig.advance_idle(245 * 60_000);
+        drive_wedge(&mut rig);
+        assert_eq!(
+            rig.worker.registry.get(0).unwrap().cam_reset_backoff_level,
+            4
+        );
+        assert_eq!(
+            rig.worker.registry.get(0).unwrap().cam_reset_cooldown_ms(),
+            CAM_RESET_MAX_COOLDOWN_MS
+        );
+        reconnect_and_reoffer(&mut rig);
+        assert_eq!(rig.reset_count("/dev/dvb/adapter0/ca0"), 6);
+
+        // Clean window at +470m (< 2 * 4h = 480m) must not decay backoff.
+        rig.advance_idle(470 * 60_000);
+        rig.step_window(&[(1301, 0, 20_000), (1401, 0, 20_000)]);
+        assert_eq!(
+            rig.worker.registry.get(0).unwrap().cam_reset_backoff_level,
+            4
+        );
+
+        // Post-ready clean window past 2 * 4h (+485m) decays backoff back to level 0.
+        rig.advance_idle(15 * 60_000);
+        rig.step_window(&[(1301, 0, 20_000), (1401, 0, 20_000)]);
+        assert_eq!(
+            rig.worker.registry.get(0).unwrap().cam_reset_backoff_level,
+            0
+        );
+        assert_eq!(
+            rig.worker.registry.get(0).unwrap().cam_reset_cooldown_ms(),
+            0
+        );
+    }
+
+    #[test]
+    fn cam_recovery_reset_escalates_cam_single_stuck_and_never_resets_unsubscribed_channel() {
+        let mut rig = CamStuckRig::with_reset(2, true);
+        rig.add_host_adapter(
+            4,
+            Some(sat_tp(1, 11_000_000, ms_tuner::Polarization::Horizontal)),
+            101,
+        );
+        rig.add_service(0, 4, 10, 0x0101, 601, 1301);
+
+        // Never-clean (unsubscribed) channel must never fire `cam_single_stuck` or Step 3 reset.
+        for _ in 0..25 {
+            rig.step_window(&[(1301, 25_000, 0)]);
+        }
+        rig.worker.service();
+        let dev0 = rig.worker.registry.get(0).unwrap();
+        assert_eq!(dev0.cam_single_stuck_last_alert_ms, -1);
+        assert_eq!(dev0.cam_reset_backoff_level, 0);
+        assert_eq!(dev0.state, CaState::Initialized);
+        assert_eq!(rig.reset_count("/dev/dvb/adapter0/ca0"), 1);
+
+        // Once proven clean, a single-mux regression past Step 2 + 18 windows triggers Step 3 reset.
+        rig.step_window(&[(1301, 0, 20_000)]);
+        rig.step_window(&[(1301, 0, 20_000)]);
+        for _ in 0..21 {
+            rig.step_window(&[(1301, 25_000, 0)]);
+        }
+        assert!(
+            rig.worker
+                .registry
+                .get(0)
+                .unwrap()
+                .cam_single_stuck_last_alert_ms
+                > 0
+        );
+        assert_eq!(
+            rig.worker.registry.get(0).unwrap().cam_reset_backoff_level,
+            1
+        );
+        let notices = rig.service_until_ready(0);
+        assert!(
+            notices.iter().any(
+                |n| matches!(n, Notice::Released(pmts) if pmts.iter().any(|&(id, _)| id == 10))
+            )
+        );
+        assert_eq!(rig.reset_count("/dev/dvb/adapter0/ca0"), 2);
+    }
+
+    #[test]
+    fn cam_recovery_reset_requires_cam_recovery_to_be_enabled() {
+        let mut rig = CamStuckRig::with_reset(2, true);
+        rig.worker
+            .registry
+            .get_mut(0)
+            .unwrap()
+            .cam_recovery_timeout_ms = 0;
+        rig.add_host_adapter(
+            4,
+            Some(sat_tp(1, 11_000_000, ms_tuner::Polarization::Horizontal)),
+            101,
+        );
+        rig.add_host_adapter(
+            5,
+            Some(sat_tp(1, 11_500_000, ms_tuner::Polarization::Vertical)),
+            202,
+        );
+        rig.add_service(0, 4, 10, 0x0101, 601, 1301);
+        rig.add_service(1, 5, 11, 0x0202, 701, 1401);
+        rig.step_window(&[(1301, 0, 20_000), (1401, 0, 20_000)]);
+        rig.step_window(&[(1301, 0, 20_000), (1401, 0, 20_000)]);
+        for _ in 0..25 {
+            rig.step_window(&[(1301, 25_000, 0), (1401, 25_000, 0)]);
+        }
+        rig.worker.service();
+        let dev0 = rig.worker.registry.get(0).unwrap();
+        assert_eq!(dev0.cam_reset_backoff_level, 0);
+        assert_eq!(dev0.state, CaState::Initialized);
+        assert_eq!(rig.reset_count("/dev/dvb/adapter0/ca0"), 1);
+    }
 }
 
 #[cfg(test)]
@@ -4062,6 +4533,9 @@ mod option_tests {
         assert_eq!(settings.limits(0), (DEFAULT_CA_PMT, 0));
         assert_eq!(settings.channels[&1].2, vec![0x0B00, 0x1702]);
         assert_eq!(settings.ci_plus_recovery_ms, 7000, "seconds become ms");
+        assert!(!settings.cam_recovery_reset, "off by default");
+        opts.cam_recovery_reset = true;
+        assert!(DvbcaSettings::from_options(&opts).cam_recovery_reset);
     }
 }
 
