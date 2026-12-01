@@ -349,7 +349,7 @@ Each milestone lists exit criteria. Tick only when all criteria hold.
   - [x] `U-09` (`crates/ms-ca-drivers/src/en50221/ciplus/crypto.rs:286-305`
     `get_bin_from_nibble`, C++ `ca.cpp:659-670`): restrict hex ranges to `b'A'..=b'F'` and
     `b'a'..=b'f'`
-- [ ] Multi-model code review fixes — `LOW` hardening & `ms-harness`/`ms-fakecam` hygiene
+- [x] Multi-model code review fixes — `LOW` hardening & `ms-harness`/`ms-fakecam` hygiene
   (verified 2026-11-19):
   - [x] Production `LOW`: `satipc/client.rs:624, 1051` (`u32::from_be_bytes` for RTCP SR packet
     count; emit `pol=none` when `pol_specified && pol == Polarization::None`),
@@ -372,7 +372,7 @@ Each milestone lists exit criteria. Tick only when all criteria hold.
     `record_read`, gate `standby_if_idle` on `!keep_reading`), `file.rs:194-233` (bound
     `scanned` packets, guard truncated looping files and unfiltered PCR pacing), and
     `ms-log/src/diag/mod.rs:314-322` (reset `HEARTBEAT_STARTED`/`FLUSH_STARTED` in `diag::stop`)
-  - [ ] Harness & FakeCAM (`ms-harness`, `ms-fakecam`): `fakeoscam.rs:32-48, 63, 138-145`
+  - [x] Harness & FakeCAM (`ms-harness`, `ms-fakecam`): `fakeoscam.rs:32-48, 63, 138-145`
     (guard `< 13`-byte `CA_PMT` frames and stop listener threads on drop across `--runs N`),
     `runner.rs:59-67, 604-611` (write `capture_file` once before parallel `thread::scope` A/B
     runs), `client.rs:259-264` (`end.checked_add(length)`), `fakecam.rs:77-85` (join serving
@@ -457,7 +457,7 @@ Unvalidated rows must be called out in release notes.
   - Both the main box (8 DVB-S2 tuners, DuoFlex CI) and the enigma2 box (armv7, `-E` and
     `diag-log`, no CAM on that box) run `main` (`2c7ccbd`) with all M9 parity/review fixes below.
   - Logs from both boxes and tvheadend go to a central Loki/Grafana host.
-- **Last session (2026-12-01, post-soak audit & GPL 2.0 license switch):** on `docs/soak-complete-and-license`:
+- **Last session (2026-12-01, post-soak audit, GPL 2.0 license switch & Harness/FakeCAM hygiene):** on `rs/harness-fakecam-hygiene` (stacked on `docs/soak-complete-and-license`):
   - Audited and marked the M9 7-day standard-mix soak complete on `main` (`2c7ccbd`, 7.89 wall days
     across both boxes; 0 panics, 0 software restarts, 0 `minisatip-rs` error/warn lines, 0/72,386
     leaked idle PIDs/FDs, 0 `#63` CAM locks, 0/64,952 zero-EMM windows; see "Soak").
@@ -466,6 +466,16 @@ Unvalidated rows must be called out in release notes.
     `src/minisatip.cpp:6-7` and staying compatible with optional `ci-plus` OpenSSL 3.x / Apache-2.0
     builds; `LICENSE` already holds the GNU GPL v2 text from `9a29ea2`), added `## License` and
     updated `## Status` in `README.md`.
+  - Closed the final 2026-11-19 multi-model review batch (`ms-harness` & `ms-fakecam` `LOW`
+    hygiene): guarded `< 13`-byte `CA_PMT` frames and joined `FakeOscam` listener threads on drop
+    (keeping `FakeOscam` alive through `run_once`), made `capture_file` atomic and wrote it once
+    before parallel `thread::scope` A/B runs, checked `end.checked_add(length)` in `client.rs`,
+    joined `HarnessCam` serving thread before `remove_dir_all`, emitted `@@` in `diff` when
+    `start == 0`, guarded empty `T_NEW_TC`/`T_TC_ERROR` in `ms-fakecam/src/host.rs`, and made
+    `rand_fill` fallible in `ms-fakecam/src/ciplus.rs`. Verified with `cargo fmt`, `cargo clippy
+    -D warnings` (incl. `ms-fakecam --all-features`), `cargo test --workspace`, musl cross-checks
+    (`x86_64`, `armv7`, `aarch64`), and `ms-harness` 21/21 pass against C++ `28dfd78` (`--fast
+    --runs 10` and `--runs 3`).
 - **Prior session (2026-11-23/24, pre-soak M10 batch):** merged to `main` (`2c7ccbd`) and deployed:
   - `V-01`–`V-14` Rust port fixes (mipsel `CA_RESET`/`CA_GET_SLOT_INFO` ioctls, SRT lock order,
     non-destructive PMT parse order, `-e`-disabled slot preservation, bounded `satipc` RTSP/TCP
@@ -624,7 +634,6 @@ Unvalidated rows must be called out in release notes.
 - **Next:**
   - C++ vs Rust decrypt-error comparison weighted by bitrate (`scripts/decerr.py`) and resource
     comparison (Rust soak metrics captured; C++ baseline pending).
-  - Remaining Harness & FakeCAM `LOW` hygiene batch and full test/harness gate.
   - CA scenarios in the harness (#36).
   - Second CI (adapter 9) once a CAM is in; test the enigma2 CI routing once a CAM
     is in that box.

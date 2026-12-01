@@ -290,7 +290,10 @@ impl CcRuntime {
             self.stage = Stage::AwaitProbeAkh;
             return vec![(TAG_CC_DATA_REQ, build_data_req(&[], &[22]))];
         }
-        rand_fill(&mut self.nonce);
+        if rand_fill(&mut self.nonce).is_none() {
+            self.stage = Stage::Done;
+            return Vec::new();
+        }
         self.stage = Stage::AwaitAuthReply;
         let request = build_data_req(&[(19, &self.nonce)], &[7, 13, 15, 17]);
         vec![(TAG_CC_DATA_REQ, request)]
@@ -370,7 +373,10 @@ impl CcRuntime {
         self.dhph = Some(dhph);
 
         let mut exp = [0u8; 256];
-        rand_fill(&mut exp);
+        if rand_fill(&mut exp).is_none() {
+            self.stage = Stage::Done;
+            return Vec::new();
+        }
         let Some(dhpm) = mod_exp(&DH_G, &exp) else {
             return Vec::new();
         };
@@ -388,7 +394,10 @@ impl CcRuntime {
         self.akh = Some(akh);
 
         let mut signature_b = [0u8; 256];
-        rand_fill(&mut signature_b);
+        if rand_fill(&mut signature_b).is_none() {
+            self.stage = Stage::Done;
+            return Vec::new();
+        }
         let mut sent: Vec<(u8, Vec<u8>)> = Vec::new();
         for &id in &self.cfg.element_order {
             let data = match id {
@@ -410,7 +419,10 @@ impl CcRuntime {
 
     /// Step C: send Ns_module and request Ns_host.
     fn start_key_seed(&mut self) -> Vec<(u32, Vec<u8>)> {
-        rand_fill(&mut self.ns_module);
+        if rand_fill(&mut self.ns_module).is_none() {
+            self.stage = Stage::Done;
+            return Vec::new();
+        }
         self.stage = Stage::AwaitNsReply;
         vec![(
             TAG_CC_DATA_REQ,
@@ -434,7 +446,10 @@ impl CcRuntime {
         self.steps += 1;
 
         let mut precursor = [0u8; 32];
-        rand_fill(&mut precursor);
+        if rand_fill(&mut precursor).is_none() {
+            self.stage = Stage::Done;
+            return Vec::new();
+        }
         let (key, iv) = key_from_precursor(&precursor);
         self.expected = Some((key, iv, self.cfg.parity));
         let serial = self.next_serial();
@@ -556,7 +571,7 @@ impl CcRuntime {
     pub(crate) fn key_request(&mut self, parity: u8) -> Option<Vec<u8>> {
         self.ks_host.as_ref()?;
         let mut precursor = [0u8; 32];
-        rand_fill(&mut precursor);
+        rand_fill(&mut precursor)?;
         let (key, iv) = key_from_precursor(&precursor);
         self.expected = Some((key, iv, parity));
         let serial = self.next_serial();
@@ -653,8 +668,8 @@ fn open_sac(sek: &[u8; 16], sak: &[u8; 16], body: &[u8]) -> Option<Vec<u8>> {
     (sac_gen_auth(sak, signed) == mac).then_some(data)
 }
 
-fn rand_fill(buf: &mut [u8]) {
-    rand_bytes(buf).expect("OpenSSL RNG");
+fn rand_fill(buf: &mut [u8]) -> Option<()> {
+    rand_bytes(buf).ok()
 }
 
 fn mod_exp(base: &[u8], exp: &[u8]) -> Option<[u8; 256]> {

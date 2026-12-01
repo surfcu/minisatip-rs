@@ -42,7 +42,9 @@ pub fn tpdu(tag: u8, data: &[u8]) -> Vec<u8> {
             v.push(TCID);
             v.extend_from_slice(data);
         }
-        T_NEW_TC | T_TC_ERROR => v.extend_from_slice(&[2, TCID, data[0]]),
+        T_NEW_TC | T_TC_ERROR => {
+            v.extend_from_slice(&[2, TCID, data.first().copied().unwrap_or(0)])
+        }
         _ => v.extend_from_slice(&[1, TCID]),
     }
     v
@@ -302,6 +304,8 @@ mod tests {
         assert_eq!(tpdu(T_RCV, &[]), [0, 1, 0x81, 1, 1]);
         assert_eq!(tpdu(T_DATA_LAST, &[]), [0, 1, 0xA0, 1, 1]);
         assert_eq!(tpdu(T_DATA_LAST, &[9, 8]), [0, 1, 0xA0, 3, 1, 9, 8]);
+        assert_eq!(tpdu(T_NEW_TC, &[]), [0, 1, T_NEW_TC, 2, 1, 0]);
+        assert_eq!(tpdu(T_TC_ERROR, &[7]), [0, 1, T_TC_ERROR, 2, 1, 7]);
     }
 
     // From tests/test_ca.cpp:1817 (open session response is 9 bytes)

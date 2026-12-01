@@ -6,6 +6,8 @@
 use std::collections::HashMap;
 use std::fs;
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::thread;
 use std::time::{Duration, Instant};
 
@@ -55,6 +57,8 @@ struct Context<'a> {
     out: Vec<String>,
 }
 
+static CAPTURE_TMP: AtomicUsize = AtomicUsize::new(0);
+
 /// Writes the capture for `profile` into `dir` and returns its path.
 pub fn capture_file(dir: &Path, profile: &str) -> Result<PathBuf, String> {
     let data =
@@ -62,7 +66,16 @@ pub fn capture_file(dir: &Path, profile: &str) -> Result<PathBuf, String> {
     fs::create_dir_all(dir).map_err(|error| error.to_string())?;
     let path = dir.join(format!("{profile}.ts"));
     if fs::read(&path).ok().as_deref() != Some(&data[..]) {
-        fs::write(&path, &data).map_err(|error| format!("{}: {error}", path.display()))?;
+        let n = CAPTURE_TMP.fetch_add(1, Ordering::Relaxed);
+        let tmp = dir.join(format!(".{profile}.{}.{n}.tmp", std::process::id()));
+        if let Err(error) = fs::write(&tmp, &data) {
+            let _ = fs::remove_file(&tmp);
+            return Err(format!("{}: {error}", path.display()));
+        }
+        if let Err(error) = fs::rename(&tmp, &path) {
+            let _ = fs::remove_file(&tmp);
+            return Err(format!("{}: {error}", path.display()));
+        }
     }
     Ok(path)
 }
@@ -105,7 +118,16 @@ pub fn run_once(
     options: &RunOptions,
 ) -> Result<Vec<String>, String> {
     let capture = capture_path(scenario, options)?;
-    let replay = replay(scenario, &capture)?;
+    run_once_with_capture(scenario, binary, options, &capture)
+}
+
+fn run_once_with_capture(
+    scenario: &Scenario,
+    binary: &Binary,
+    options: &RunOptions,
+    capture: &Path,
+) -> Result<Vec<String>, String> {
+    let replay = replay(scenario, capture)?;
     let workdir = options.workroot.join(&scenario.name).join(&binary.label);
     fs::create_dir_all(&workdir).map_err(|error| error.to_string())?;
     let oscam = if scenario.oscam {
@@ -131,7 +153,7 @@ pub fn run_once(
     }
     let reserved: Vec<u16> = oscam.iter().map(|oscam| oscam.port).collect();
     let launch = Launch {
-        capture: &capture,
+        capture,
         adapters: scenario.adapters,
         bitrate: scenario.bitrate,
         args: &args,
@@ -166,7 +188,7 @@ pub fn run_once(
         udp: HashMap::new(),
         streams: HashMap::new(),
         closed: HashMap::new(),
-        dvbapi: oscam.map(|oscam| (oscam.log, 0)),
+        dvbapi: oscam.as_ref().map(|oscam| (Arc::clone(&oscam.log), 0)),
         #[cfg(unix)]
         capmt: cam.as_ref().map(|cam| (cam, 0)),
         out: vec![format!("# scenario {}", scenario.name)],
@@ -592,6 +614,16 @@ pub fn compare(scenario: &Scenario, comparison: &Comparison<'_>, options: &RunOp
         passed = false;
         report.push_str("missing golden transcript\n");
     }
+    let capture = match capture_path(scenario, options) {
+        Ok(path) => path,
+        Err(error) => {
+            return Outcome {
+                name: scenario.name.clone(),
+                passed: false,
+                report: format!("error: {error}\n"),
+            };
+        }
+    };
     for run in 0..comparison.runs.max(1) {
         let a = Binary {
             label: format!("A-{}", comparison.a.label),
@@ -602,8 +634,8 @@ pub fn compare(scenario: &Scenario, comparison: &Comparison<'_>, options: &RunOp
             path: comparison.b.path.clone(),
         };
         let (ta, tb) = thread::scope(|scope| {
-            let ha = scope.spawn(|| run_once(scenario, &a, options));
-            let hb = scope.spawn(|| run_once(scenario, &b, options));
+            let ha = scope.spawn(|| run_once_with_capture(scenario, &a, options, &capture));
+            let hb = scope.spawn(|| run_once_with_capture(scenario, &b, options, &capture));
             (
                 ha.join().unwrap_or_else(|_| Err("panic".to_owned())),
                 hb.join().unwrap_or_else(|_| Err("panic".to_owned())),
@@ -702,6 +734,26 @@ mod tests {
         assert_eq!(capture_path(&scenario, &options), Ok(dir.join("rec.ts")));
         let replay = replay(&scenario, &dir.join("rec.ts")).expect("replay");
         assert_eq!(replay.loop_ms, 188 * 4 * 8 * 1000 / scenario.bitrate);
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn capture_file_is_safe_under_parallel_calls() {
+        let dir = std::env::temp_dir().join(format!("ms-harness-cap-par-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        let expected = crate::tsgen::generate("fta").expect("fta profile");
+        let results: Vec<PathBuf> = thread::scope(|scope| {
+            (0..8)
+                .map(|_| scope.spawn(|| capture_file(&dir, "fta").expect("capture_file")))
+                .collect::<Vec<_>>()
+                .into_iter()
+                .map(|h| h.join().expect("thread"))
+                .collect()
+        });
+        for path in results {
+            assert_eq!(path, dir.join("fta.ts"));
+            assert_eq!(fs::read(&path).expect("read"), expected);
+        }
         let _ = fs::remove_dir_all(&dir);
     }
 }

@@ -260,7 +260,8 @@ fn message_length(buffer: &[u8]) -> Option<usize> {
     let end = buffer.windows(4).position(|window| window == b"\r\n\r\n")? + 4;
     let head = String::from_utf8_lossy(&buffer[..end]);
     let length = content_length(&head).unwrap_or(0);
-    (buffer.len() >= end + length).then_some(end + length)
+    let total = end.checked_add(length)?;
+    (buffer.len() >= total).then_some(total)
 }
 
 fn content_length(head: &str) -> Option<usize> {
@@ -392,4 +393,17 @@ fn read_http_stream(
         let _ = head.send(String::from_utf8_lossy(&pending).into_owned());
     }
     lock(&data).closed = true;
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn message_length_guards_content_length_overflow() {
+        let huge = format!("RTSP/1.0 200 OK\r\nContent-Length: {}\r\n\r\n", usize::MAX);
+        assert_eq!(message_length(huge.as_bytes()), None);
+        let ok = b"RTSP/1.0 200 OK\r\nContent-Length: 4\r\n\r\nabcd";
+        assert_eq!(message_length(ok), Some(ok.len()));
+    }
 }

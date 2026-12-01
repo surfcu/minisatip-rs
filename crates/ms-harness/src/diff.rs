@@ -37,7 +37,7 @@ pub fn diff(a: &[String], b: &[String], label_a: &str, label_b: &str) -> String 
     let mut shown_until = 0usize;
     for &k in &changed {
         let start = k.saturating_sub(CONTEXT).max(shown_until);
-        if start > shown_until || (shown_until == 0 && start > 0) {
+        if shown_until == 0 || start > shown_until {
             out.push_str("@@\n");
         }
         let end = (k + CONTEXT + 1).min(ops.len());
@@ -70,5 +70,16 @@ mod tests {
         assert!(out.contains("- 5\n+ X\n"), "{out}");
         assert!(out.contains("  4\n"), "{out}");
         assert!(!out.contains("  1\n"), "{out}");
+    }
+
+    #[test]
+    fn emits_hunk_header_when_diff_starts_at_line_zero() {
+        let a = lines("first\nsecond\nthird");
+        let b = lines("changed\nsecond\nthird");
+        let out = diff(&a, &b, "A", "B");
+        assert_eq!(
+            out,
+            "--- A\n+++ B\n@@\n- first\n+ changed\n  second\n  third\n"
+        );
     }
 }

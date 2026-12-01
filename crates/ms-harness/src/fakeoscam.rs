@@ -2,11 +2,12 @@
 //! filters each CA_PMT's ECM PIDs and logs one line per message (see docs/harness.md).
 
 use std::collections::BTreeSet;
-use std::io::{Read, Write};
+use std::io::{ErrorKind, Read, Write};
 use std::net::{TcpListener, TcpStream};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::thread;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 const CLIENT_INFO: u32 = 0xFFFF_0001;
 const SERVER_INFO: u32 = 0xFFFF_0002;
@@ -20,31 +21,56 @@ const LIST_MANAGEMENT: [&str; 6] = ["MORE", "FIRST", "LAST", "ONLY", "ADD", "UPD
 /// The recorded DVBAPI log, shared with the runner.
 pub type Log = Arc<Mutex<Vec<String>>>;
 
-/// A fake OSCam listening on 127.0.0.1.
+/// A fake OSCam listening on 127.0.0.1; stopped and joined on drop.
 pub struct FakeOscam {
     pub port: u16,
     pub log: Log,
+    stop: Arc<AtomicBool>,
+    thread: Option<thread::JoinHandle<()>>,
 }
 
 impl FakeOscam {
-    /// Listens on a free port and serves one client at a time; the thread lives
-    /// until the harness exits.
+    /// Listens on a free port and serves one client at a time until dropped.
     pub fn start() -> std::io::Result<Self> {
         let listener = TcpListener::bind("127.0.0.1:0")?;
         let port = listener.local_addr()?.port();
         let log: Log = Arc::default();
         let shared = Arc::clone(&log);
-        thread::spawn(move || {
+        let stop = Arc::new(AtomicBool::new(false));
+        let stop_flag = Arc::clone(&stop);
+        let handle = thread::spawn(move || {
             for stream in listener.incoming() {
+                if stop_flag.load(Ordering::Acquire) {
+                    return;
+                }
                 let Ok(stream) = stream else {
                     return;
                 };
                 push(&shared, "connect".to_owned());
-                serve(stream, &shared);
+                serve(stream, &shared, &stop_flag);
                 push(&shared, "disconnect".to_owned());
+                if stop_flag.load(Ordering::Acquire) {
+                    return;
+                }
             }
         });
-        Ok(Self { port, log })
+        Ok(Self {
+            port,
+            log,
+            stop,
+            thread: Some(handle),
+        })
+    }
+}
+
+impl Drop for FakeOscam {
+    fn drop(&mut self) {
+        self.stop.store(true, Ordering::Release);
+        // Unblock `accept` so the listener thread observes `stop` and exits.
+        let _ = TcpStream::connect(("127.0.0.1", self.port));
+        if let Some(handle) = self.thread.take() {
+            let _ = handle.join();
+        }
     }
 }
 
@@ -72,16 +98,31 @@ fn message_len(buf: &[u8]) -> Option<usize> {
     (buf.len() >= len).then_some(len)
 }
 
-fn serve(mut sock: TcpStream, log: &Log) {
-    let _ = sock.set_read_timeout(Some(Duration::from_secs(60)));
+fn serve(mut sock: TcpStream, log: &Log, stop: &AtomicBool) {
+    let _ = sock.set_read_timeout(Some(Duration::from_millis(100)));
+    let mut idle_since = Instant::now();
     let mut buf = Vec::new();
     let mut chunk = [0u8; 4096];
     // (demux, filter) pairs whose data was recorded once already.
     let mut seen_data = BTreeSet::new();
     loop {
+        if stop.load(Ordering::Acquire) {
+            break;
+        }
         let n = match sock.read(&mut chunk) {
-            Ok(0) | Err(_) => break,
-            Ok(n) => n,
+            Ok(0) => break,
+            Ok(n) => {
+                idle_since = Instant::now();
+                n
+            }
+            Err(e) if matches!(e.kind(), ErrorKind::WouldBlock | ErrorKind::TimedOut) => {
+                if idle_since.elapsed() >= Duration::from_secs(60) {
+                    break;
+                }
+                continue;
+            }
+            Err(e) if e.kind() == ErrorKind::Interrupted => continue,
+            Err(_) => break,
         };
         buf.extend_from_slice(&chunk[..n]);
         while let Some(len) = message_len(&buf) {
@@ -136,6 +177,9 @@ fn serve(mut sock: TcpStream, log: &Log) {
 /// Decodes a CA_PMT: list management, program, command, descriptors and ES list.
 /// Returns the line and the ECM filters to set (key, demux, ECM pid).
 fn ca_pmt(msg: &[u8]) -> (String, Vec<(u8, u8, u16)>) {
+    if msg.len() < 13 {
+        return (format!("ca_pmt truncated len={}", msg.len()), Vec::new());
+    }
     let lm = LIST_MANAGEMENT
         .get(usize::from(msg[6]))
         .copied()
@@ -226,5 +270,28 @@ mod tests {
             "ca_pmt lm=ONLY sid=0001 cmd=1 desc=[83:00 84:0100 86:00 87:00 09:0100e1f0] es=[02:0101]"
         );
         assert_eq!(filters, [(0, 0, 0x1F0)]);
+    }
+
+    #[test]
+    fn short_ca_pmt_does_not_panic() {
+        for payload_len in 0u16..7 {
+            let mut msg = CA_PMT.to_be_bytes().to_vec();
+            msg.extend_from_slice(&payload_len.to_be_bytes());
+            msg.resize(6 + usize::from(payload_len), 0);
+            assert_eq!(message_len(&msg), Some(msg.len()));
+            let (line, filters) = ca_pmt(&msg);
+            assert_eq!(line, format!("ca_pmt truncated len={}", msg.len()));
+            assert!(filters.is_empty());
+        }
+    }
+
+    #[test]
+    fn drop_stops_listener_without_logging_wakeup() {
+        let oscam = FakeOscam::start().expect("start fake oscam");
+        let log = Arc::clone(&oscam.log);
+        let port = oscam.port;
+        drop(oscam);
+        assert!(log.lock().unwrap().is_empty());
+        assert!(TcpStream::connect(("127.0.0.1", port)).is_err());
     }
 }

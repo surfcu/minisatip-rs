@@ -23,6 +23,7 @@ pub struct HarnessCam {
     pub path: PathBuf,
     dir: PathBuf,
     recorder: Recorder,
+    thread: Option<thread::JoinHandle<()>>,
 }
 
 impl HarnessCam {
@@ -45,13 +46,14 @@ impl HarnessCam {
             Arc::new(MonotonicClock::default()),
             recorder.clone(),
         )));
-        thread::spawn(move || {
+        let handle = thread::spawn(move || {
             let _ = ms_fakecam::io::serve_datagram_listener(&cam, &sock);
         });
         Ok(Self {
             path,
             dir,
             recorder,
+            thread: Some(handle),
         })
     }
 
@@ -80,6 +82,23 @@ impl Drop for HarnessCam {
         if let Ok(sock) = UnixDatagram::unbound() {
             let _ = sock.send_to(&[], &self.path);
         }
+        if let Some(handle) = self.thread.take() {
+            let _ = handle.join();
+        }
         let _ = std::fs::remove_dir_all(&self.dir);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn drop_joins_thread_and_cleans_socket_dir() {
+        let cam = HarnessCam::start().expect("start fake cam");
+        let dir = cam.dir.clone();
+        assert!(cam.path.exists());
+        drop(cam);
+        assert!(!dir.exists());
     }
 }
