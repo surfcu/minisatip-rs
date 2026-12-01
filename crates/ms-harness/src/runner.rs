@@ -138,14 +138,19 @@ fn run_once_with_capture(
     // Declared before the server, so the server stops first (a closed datagram
     // peer is not signalled to the host).
     #[cfg(unix)]
-    let cam = if scenario.cam {
+    let cam = if scenario.ddci {
+        Some(
+            crate::fakecam::HarnessCam::start_ddci(scenario.adapters)
+                .map_err(|error| format!("fake ddci cam: {error}"))?,
+        )
+    } else if scenario.cam {
         Some(crate::fakecam::HarnessCam::start().map_err(|error| format!("fake cam: {error}"))?)
     } else {
         None
     };
     #[cfg(not(unix))]
-    if scenario.cam {
-        return Err("cam: true needs unix sockets".to_owned());
+    if scenario.cam || scenario.ddci {
+        return Err("cam/ddci scenarios need unix sockets".to_owned());
     }
     let mut args = scenario.args.clone();
     if let Some(oscam) = &oscam {
@@ -163,6 +168,10 @@ fn run_once_with_capture(
         ca_socket: cam.as_ref().map(|cam| cam.path.as_path()),
         #[cfg(not(unix))]
         ca_socket: None,
+        #[cfg(unix)]
+        ddci_socket: cam.as_ref().and_then(|cam| cam.ddci_path.as_deref()),
+        #[cfg(not(unix))]
+        ddci_socket: None,
         reserved: &reserved,
     };
     let server = Server::start(binary, &launch).map_err(|error| error.to_string())?;

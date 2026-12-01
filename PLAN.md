@@ -476,6 +476,14 @@ Unvalidated rows must be called out in release notes.
     -D warnings` (incl. `ms-fakecam --all-features`), `cargo test --workspace`, musl cross-checks
     (`x86_64`, `armv7`, `aarch64`), and `ms-harness` 21/21 pass against C++ `28dfd78` (`--fast
     --runs 10` and `--runs 3`).
+  - Closed `#36` Phase C (DDCI CAPMT differential scenarios, `DEV-302`): added unix stream DDCI
+    TS server (`serve_ddci_listener`) to `ms-fakecam`, wired `MINISATIP_REPLAY_DDCI` +
+    `MINISATIP_REPLAY_ADAPTERS` into both Rust (`replay_ca.rs`, `runtime.rs`) and C++
+    (`harness/cpp-replay.patch` against `28dfd78`), added `ddci: true` to `ms-harness`, and
+    recorded 4 new fast DDCI scenarios + goldens (`22-ddci-join-leave` with TS round-trip,
+    `23-ddci-rejoin`, `24-ddci-multi` with `-c 1:**2`, and `25-ddci-two-adapters` with colliding
+    PID/ECM remapping across 2 tuners -> 1 DDCI adapter). All 25 scenarios pass C++-vs-Rust
+    against `harness/golden` (`--fast --runs 10`).
 - **Prior session (2026-11-23/24, pre-soak M10 batch):** merged to `main` (`2c7ccbd`) and deployed:
   - `V-01`–`V-14` Rust port fixes (mipsel `CA_RESET`/`CA_GET_SLOT_INFO` ioctls, SRT lock order,
     non-destructive PMT parse order, `-e`-disabled slot preservation, bounded `satipc` RTSP/TCP
@@ -616,9 +624,10 @@ Unvalidated rows must be called out in release notes.
     job runs it and the CSA tests with libdvbcsa. DVBAPI messages are checked by the
     ported `test_dvbapi` tests. The harness diffs the DVBAPI messages against a
     recording fake OSCam (scenarios 16-18: join/leave, zap, two services, #36).
-  - M6: the harness diffs the EN50221 CAPMT sequences with a fake CAM (scenarios 19-21:
-    join/leave, rejoin, `-c 0:**2` shared CAPMTs); DDCI CAPMTs are not in the
-    harness yet (#36 phase C). The real-CAM join/leave/rejoin check passed. The runtime drives
+  - M6: the harness diffs the EN50221 CAPMT sequences with a fake CAM on both direct CI
+    (scenarios 19-21: join/leave, rejoin, `-c 0:**2` shared CAPMTs) and DDCI (scenarios 22-25:
+    join/leave + TS round-trip, rejoin, `-c 1:**2` shared CAPMTs, and two-adapter colliding
+    PID/ECM remapping, closing `#36`). The real-CAM join/leave/rejoin check passed. The runtime drives
     `ms_ca::CaDevice` directly, one PMT at a time; the unused `Reconciler` was removed (#37).
   - M7: the same scenarios diff every APDU with the fake CAM, from the CAM init on; they
     found the first CA keepalive firing before the init reply (fixed: a 1 s idle
@@ -634,7 +643,6 @@ Unvalidated rows must be called out in release notes.
 - **Next:**
   - C++ vs Rust decrypt-error comparison weighted by bitrate (`scripts/decerr.py`) and resource
     comparison (Rust soak metrics captured; C++ baseline pending).
-  - CA scenarios in the harness (#36).
   - Second CI (adapter 9) once a CAM is in; test the enigma2 CI routing once a CAM
     is in that box.
   - M10 follow-ups: upstream `#1558` late-CW diagnostics, `#1527` `enigma-ddci` decision, Step 3
@@ -834,7 +842,7 @@ Unvalidated rows must be called out in release notes.
   - Evidence: heartbeats, events and panics in Loki, a soak dashboard and a daily
     report script (private homelab notes). Known: CC errors right after a scrambled
     service starts come from the CAM.
-- **Tracked issues:** CA harness scenarios (#36); #37 resolved (the unused reconciler was removed, the event-driven CA path is the runtime);
+- **Tracked issues:** #36 resolved (DVBAPI scenarios 16-18, direct EN50221 CAPMT scenarios 19-21, DDCI CAPMT + TS round-trip + two-adapter remapping scenarios 22-25); #37 resolved (the unused reconciler was removed, the event-driven CA path is the runtime);
   CAM blocked after a CAM MMI error message until restart (#63), in CI+ and in plain CI,
   with C++ as well as minisatip-rs; `--cam-recovery` (#80, a CAPMT re-send since #88, plus
   the per-service re-join of #94) is the plain-CI recovery under test. Upstream: the DDCI

@@ -13,13 +13,12 @@ The architecture, milestones and conventions are in [PLAN.md](PLAN.md).
 ported. The binary runs as a daily-driver tvheadend SAT>IP backend on real
 hardware and passed its 7-day standard-mix soak test (`main` `2c7ccbd`,
 2026-11-24 to 2026-12-01, both `x86_64` and `armv7` Enigma2 boxes); M9 exit
-remains gated on the C++ vs Rust decrypt-error/resource comparison and
-remaining CA harness scenarios.
+remains gated on the C++ vs Rust decrypt-error/resource comparison.
 
 - Upstream baseline: `catalinii/minisatip` `28dfd78`.
 - The C++ test suites are ported; `test_utils.cpp` 9 of its 12 tests (DEV-282).
-- The differential harness matches the C++ binary on 21 scenarios: RTSP/HTTP/RTP,
-  DVBAPI against a fake OSCam, and EN50221 CAPMTs through a fake CAM.
+- The differential harness matches the C++ binary on 25 scenarios: RTSP/HTTP/RTP,
+  DVBAPI against a fake OSCam, and direct + DDCI EN50221 CAPMTs through a fake CAM.
 - Intentional differences from C++ are listed in [docs/deviations.md](docs/deviations.md).
 
 ### Hardware validation
@@ -58,8 +57,6 @@ Details are in [docs/hardware-matrix.md](docs/hardware-matrix.md).
   after the CAPMT join. A window counts as stuck only with at least 1000 scrambled ES
   packets, so very low-rate services (for example a 64 kbit/s audio-only service) do
   not trigger it, and a SID on more than one PMT of the CAM is excluded.
-- DDCI CAPMTs are not in the harness yet (#36 phase C); they are compared with C++
-  by the ported unit tests and by the real-CAM check.
 - The runtime drives `ms_ca::CaDevice` directly, one PMT at a time as the scheduler offers
   and removes it (the C++ event-driven path); there are no alternative CA policies yet (M10).
 - Netceiver is parked (PLAN §3): the `ms-tuner` backend exists but the binary does

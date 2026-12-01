@@ -38,6 +38,9 @@ pub struct Scenario {
     /// Gives replay adapter 0 a fake CAM through `MINISATIP_REPLAY_CA` (EN50221).
     #[serde(default)]
     pub cam: bool,
+    /// Adds a fake DDCI adapter after the replay tuners (`MINISATIP_REPLAY_DDCI`).
+    #[serde(default)]
+    pub ddci: bool,
     pub steps: Vec<Step>,
     #[serde(skip)]
     pub path: PathBuf,
@@ -266,12 +269,21 @@ impl Scenario {
         if dvbapi && !scenario.oscam {
             return Err(format!("{}: dvbapi steps need oscam: true", path.display()));
         }
+        if scenario.cam && scenario.ddci {
+            return Err(format!(
+                "{}: cam: true and ddci: true cannot both be set",
+                path.display()
+            ));
+        }
         let capmt = scenario
             .steps
             .iter()
             .any(|step| matches!(step, Step::Capmt(_)));
-        if capmt && !scenario.cam {
-            return Err(format!("{}: capmt steps need cam: true", path.display()));
+        if capmt && !scenario.cam && !scenario.ddci {
+            return Err(format!(
+                "{}: capmt steps need cam: true or ddci: true",
+                path.display()
+            ));
         }
         if scenario.adapters == 0 {
             return Err(format!("{}: adapters must be at least 1", path.display()));
@@ -347,6 +359,15 @@ steps:
         let with = format!("name: d\ncapture: ca\noscam: true\n{steps}");
         let scenario = Scenario::parse(&with, Path::new("d.yaml")).expect("parse");
         assert!(matches!(&scenario.steps[0], Step::Dvbapi(wait) if wait.until == "ca_pmt"));
+    }
+
+    #[test]
+    fn ddci_enables_capmt_and_rejects_cam_overlap() {
+        let steps = "steps: [{ capmt: { until: ca_pmt } }]\n";
+        let ddci = format!("name: c\ncapture: ca\nddci: true\n{steps}");
+        assert!(Scenario::parse(&ddci, Path::new("c.yaml")).is_ok());
+        let both = format!("name: c\ncapture: ca\ncam: true\nddci: true\n{steps}");
+        assert!(Scenario::parse(&both, Path::new("c.yaml")).is_err());
     }
 
     #[test]

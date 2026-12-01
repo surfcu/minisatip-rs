@@ -6,6 +6,9 @@ use std::sync::Mutex;
 
 /// Largest message read at once, as `ca_read_tpdu` does.
 pub const MAX_MESSAGE: usize = 4096;
+/// TS read chunk for DDCI stream sockets (64 packets = 12,032 bytes).
+#[cfg(unix)]
+const DDCI_CHUNK: usize = 188 * 64;
 
 fn lock(cam: &Mutex<FakeCam>) -> std::sync::MutexGuard<'_, FakeCam> {
     cam.lock().unwrap_or_else(|e| e.into_inner())
@@ -73,6 +76,103 @@ pub fn serve_datagram_listener(
             let _ = sock.send_to_addr(&reply, &from);
         }
     }
+}
+
+/// Serves the DDCI TS stream on a bound unix listener until `stop` is set.
+#[cfg(unix)]
+pub fn serve_ddci_listener(
+    cam: &Mutex<FakeCam>,
+    listener: &std::os::unix::net::UnixListener,
+    stop: &std::sync::atomic::AtomicBool,
+) -> io::Result<()> {
+    use std::sync::atomic::Ordering;
+
+    while !stop.load(Ordering::Relaxed) {
+        let (stream, _) = match listener.accept() {
+            Ok(accepted) => accepted,
+            Err(e) if e.kind() == io::ErrorKind::Interrupted => continue,
+            Err(e) => return Err(e),
+        };
+        if stop.load(Ordering::Relaxed) {
+            return Ok(());
+        }
+        serve_ddci_stream(cam, stream, stop);
+    }
+    Ok(())
+}
+
+#[cfg(unix)]
+fn serve_ddci_stream(
+    cam: &Mutex<FakeCam>,
+    mut stream: std::os::unix::net::UnixStream,
+    stop: &std::sync::atomic::AtomicBool,
+) {
+    use std::sync::atomic::Ordering;
+    use std::time::Duration;
+
+    let _ = stream.set_read_timeout(Some(Duration::from_millis(50)));
+    let _ = stream.set_write_timeout(Some(Duration::from_millis(500)));
+    let mut buf = [0u8; DDCI_CHUNK];
+    while !stop.load(Ordering::Relaxed) {
+        match stream.read(&mut buf) {
+            Ok(0) => break,
+            Ok(n) => {
+                let out = {
+                    let mut guard = lock(cam);
+                    guard.write_ts(&buf[..n]);
+                    guard.read_ts()
+                };
+                if !out.is_empty() && !write_ddci(&mut stream, &out, stop) {
+                    break;
+                }
+            }
+            Err(e)
+                if matches!(
+                    e.kind(),
+                    io::ErrorKind::WouldBlock | io::ErrorKind::TimedOut
+                ) =>
+            {
+                let out = {
+                    let mut guard = lock(cam);
+                    if guard.ts_pending() > 0 {
+                        guard.read_ts()
+                    } else {
+                        Vec::new()
+                    }
+                };
+                if !out.is_empty() && !write_ddci(&mut stream, &out, stop) {
+                    break;
+                }
+            }
+            Err(e) if e.kind() == io::ErrorKind::Interrupted => continue,
+            Err(_) => break,
+        }
+    }
+}
+
+#[cfg(unix)]
+fn write_ddci(
+    stream: &mut std::os::unix::net::UnixStream,
+    mut data: &[u8],
+    stop: &std::sync::atomic::AtomicBool,
+) -> bool {
+    use std::sync::atomic::Ordering;
+
+    while !data.is_empty() && !stop.load(Ordering::Relaxed) {
+        match stream.write(data) {
+            Ok(0) => return false,
+            Ok(n) => data = &data[n..],
+            Err(e)
+                if matches!(
+                    e.kind(),
+                    io::ErrorKind::Interrupted
+                        | io::ErrorKind::WouldBlock
+                        | io::ErrorKind::TimedOut
+                ) => {}
+            Err(_) => return false,
+        }
+    }
+    !stop.load(Ordering::Relaxed)
 }
 
 #[cfg(test)]
@@ -146,5 +246,46 @@ mod tests {
         assert!(n > 5);
         host.send(&[]).unwrap();
         t.join().unwrap().unwrap();
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn ddci_listener_round_trips_ts_and_stops_cleanly() {
+        use std::os::unix::net::{UnixListener, UnixStream};
+        use std::sync::atomic::{AtomicBool, Ordering};
+
+        let dir = std::env::temp_dir().join(format!("ms-fakecam-ddci-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("ddci");
+        let listener = UnixListener::bind(&path).unwrap();
+        let cam = Arc::new(cam());
+        let stop = Arc::new(AtomicBool::new(false));
+        let (c, s) = (Arc::clone(&cam), Arc::clone(&stop));
+        let t = std::thread::spawn(move || serve_ddci_listener(&c, &listener, &s));
+
+        let mut host = UnixStream::connect(&path).unwrap();
+        let mut clear = [0xAAu8; 188];
+        clear[..4].copy_from_slice(&[0x47, 0x01, 0x01, 0x10]);
+        let mut scrambled = [0x55u8; 188];
+        scrambled[..4].copy_from_slice(&[0x47, 0x01, 0x02, 0x90]);
+        host.write_all(&clear).unwrap();
+        host.write_all(&scrambled).unwrap();
+
+        let mut got = [0u8; 188 * 2];
+        host.read_exact(&mut got).unwrap();
+        assert_eq!(&got[..188], &clear);
+        assert_eq!(&got[188..], &scrambled);
+        let stats = lock(&cam).ts_stats();
+        assert_eq!(
+            (stats.packets_in, stats.packets_out, stats.still_scrambled),
+            (2, 2, 1)
+        );
+
+        drop(host);
+        stop.store(true, Ordering::Relaxed);
+        let _ = UnixStream::connect(&path);
+        t.join().unwrap().unwrap();
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

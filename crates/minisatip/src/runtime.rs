@@ -364,7 +364,6 @@ impl Runtime {
         scheduler.set_sdt_charset(sdt_charset);
         let replay = std::env::var_os("MINISATIP_REPLAY").map(PathBuf::from);
         let replay_enabled = replay.is_some();
-        let adapter_ids = adapter_ids(opts);
         let mut handles: Vec<Option<AdapterHandle>> = (0..MAX_ADAPTERS).map(|_| None).collect();
         let bandwidth = Arc::new(Bandwidth::new());
         let mut ca = CaRuntime::new(opts);
@@ -385,7 +384,21 @@ impl Runtime {
                 .map_err(|error| format!("cannot start the CA thread: {error}"))?;
                 ca.attach_dvbca(&mut scheduler, dvbca);
             }
-            for aid in adapter_ids {
+            // DDCI attaches before replay tuners so tuners receive DdciStage.
+            #[cfg(unix)]
+            let replay_ddci = std::env::var("MINISATIP_REPLAY_DDCI")
+                .ok()
+                .map(|raw| crate::replay_ca::parse_ddci_paths(&raw))
+                .unwrap_or_default();
+            #[cfg(unix)]
+            let replay_hub = (!replay_ddci.is_empty()).then(crate::ddci::DdciHub::new);
+            #[cfg(unix)]
+            if let Some(hub) = replay_hub.as_ref() {
+                ca.attach_ddci(&mut scheduler, hub.clone());
+            }
+            let (tuner_ids, first_ddci_slot) =
+                replay_tuner_slots(opts, &scheduler, replay_adapter_count());
+            for aid in tuner_ids {
                 let tuner = FileReplayTuner::open(
                     &path,
                     FileReplayConfig {
@@ -414,6 +427,24 @@ impl Runtime {
                     ));
                 }
             }
+            #[cfg(unix)]
+            if let Some(hub) = replay_hub {
+                spawn_replay_ddci(
+                    opts,
+                    ReplayDdciSpec {
+                        first_slot: first_ddci_slot,
+                        paths: &replay_ddci,
+                        hub: &hub,
+                        has_ca: replay_ca.is_some(),
+                    },
+                    &mut scheduler,
+                    &mut handles,
+                    Some(Arc::clone(&bandwidth)),
+                    &mut ca,
+                )?;
+            }
+            #[cfg(not(unix))]
+            let _ = first_ddci_slot;
         }
         #[cfg(all(feature = "linux-dvb", target_os = "linux"))]
         if !replay_enabled && !opts.disable_dvb {
@@ -2149,6 +2180,103 @@ fn replay_pacing() -> Pacing {
         .map_or(Pacing::None, Pacing::FixedBitrate)
 }
 
+/// `MINISATIP_REPLAY_ADAPTERS=<n>` sets the replay tuner count (matches C++ replay.cpp).
+fn replay_adapter_count() -> Option<usize> {
+    std::env::var("MINISATIP_REPLAY_ADAPTERS")
+        .ok()
+        .and_then(|value| value.trim().parse::<usize>().ok())
+}
+
+/// Replay tuner slots and the first slot left for replay DDCI adapters.
+fn replay_tuner_slots(
+    opts: &Options,
+    scheduler: &Scheduler,
+    count_env: Option<usize>,
+) -> (Vec<usize>, usize) {
+    if let Some(count) = count_env {
+        let count = count.clamp(1, MAX_ADAPTERS);
+        let ids = (0..count)
+            .filter(|&aid| !scheduler.is_disabled(aid))
+            .collect();
+        return (ids, count);
+    }
+    let ids = adapter_ids(opts);
+    let next = ids.iter().copied().max().map_or(0, |max| max + 1);
+    (ids, next)
+}
+
+#[cfg(unix)]
+struct ReplayDdciSpec<'a> {
+    first_slot: usize,
+    paths: &'a [String],
+    hub: &'a crate::ddci::DdciHub,
+    has_ca: bool,
+}
+
+/// Opens replay DDCI sockets as CI adapters after the replay tuners (DEV-283).
+#[cfg(unix)]
+fn spawn_replay_ddci(
+    opts: &Options,
+    spec: ReplayDdciSpec<'_>,
+    scheduler: &mut Scheduler,
+    handles: &mut [Option<AdapterHandle>],
+    bandwidth: Option<Arc<Bandwidth>>,
+    ca: &mut CaRuntime,
+) -> Result<(), String> {
+    let buffer = usize::try_from(opts.adapter_buffer)
+        .ok()
+        .filter(|size| *size > 0)
+        .unwrap_or(ms_net::dataplane::ADAPTER_BUFFER);
+    for (offset, path) in spec.paths.iter().enumerate() {
+        let aid = spec.first_slot + offset;
+        if aid >= MAX_ADAPTERS {
+            break;
+        }
+        if scheduler.is_disabled(aid) {
+            continue;
+        }
+        let (reader, writer) = crate::replay_ca::open_ddci(aid, path)
+            .map_err(|error| format!("cannot open replay DDCI {path}: {error}"))?;
+        let (writer, reader) = ca.ci_io(aid, Box::new(writer), Box::new(reader));
+        spec.hub.open_device(
+            aid,
+            writer,
+            u8::try_from(aid).is_ok_and(|id| opts.disable_cat.contains(&id)),
+        );
+        let handle = spawn_adapter_with(
+            aid,
+            reader,
+            buffer,
+            ms_net::dataplane::clamp_threshold(opts.udp_threshold),
+            opts.emulate_pids_all,
+            bandwidth.clone(),
+            ca.ci_stages(aid),
+        )?;
+        handle.send(Command::KeepReading(true));
+        let bridge = DataPlaneTuner::from_handle(&handle);
+        let mut config = AdapterConfig {
+            enabled: true,
+            adapter_type: ms_sched::AdapterType::Ci,
+            ..AdapterConfig::default()
+        };
+        set_phy_numbers(&mut config, aid as u32, 0);
+        scheduler.add_adapter(aid, config, Box::new(bridge));
+        handles[aid] = Some(handle);
+        scheduler.post_tune_adapter(aid);
+        ca.adapter_added(scheduler, aid);
+        if spec.has_ca {
+            ca.dvbca_init_dev(ms_ca_drivers::en50221::AdapterInfo {
+                id: aid as i32,
+                enabled: true,
+                kind: ms_ca_drivers::en50221::AdapterKind::Ci,
+                pa: aid as u32,
+                fe: 0,
+            });
+        }
+    }
+    Ok(())
+}
+
 fn adapter_ids(opts: &Options) -> Vec<usize> {
     // `enable_adapters` disables every slot before applying the selection, so
     // `-e ""` leaves no adapters at all (adapter.cpp:1626-1646).
@@ -3627,6 +3755,32 @@ mod tests {
                 sip: "10.1.2.3".to_owned(),
                 transport_type: 1,
             })
+        );
+    }
+
+    #[test]
+    fn replay_tuner_slots_respect_count_env_and_enabled_mask() {
+        let mut sched = Scheduler::new();
+        let opts = Options {
+            enabled_adapters: Some(vec![0, 1]),
+            ..Options::default()
+        };
+        apply_enabled_adapters(&mut sched, &opts);
+        // With MINISATIP_REPLAY_ADAPTERS=1 and -e 0-1, slot 0 is the tuner and 1 is free for DDCI.
+        assert_eq!(replay_tuner_slots(&opts, &sched, Some(1)), (vec![0], 1));
+        assert_eq!(replay_tuner_slots(&opts, &sched, Some(2)), (vec![0, 1], 2));
+        // Without the env var, `-e 0-1` falls back to legacy adapter_ids.
+        assert_eq!(replay_tuner_slots(&opts, &sched, None), (vec![0, 1], 2));
+
+        let mut empty_sched = Scheduler::new();
+        let empty = Options {
+            enabled_adapters: Some(Vec::new()),
+            ..Options::default()
+        };
+        apply_enabled_adapters(&mut empty_sched, &empty);
+        assert_eq!(
+            replay_tuner_slots(&empty, &empty_sched, Some(1)),
+            (vec![], 1)
         );
     }
 }

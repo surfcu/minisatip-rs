@@ -1,11 +1,15 @@
-//! Harness CA device for replay adapters (`MINISATIP_REPLAY_CA`, DEV-283): a unix
-//! datagram socket to a fake CAM stands in for `/dev/dvb/adapterN/caM`.
+//! Harness CA and DDCI devices for replay adapters (`MINISATIP_REPLAY_CA`, DEV-283;
+//! `MINISATIP_REPLAY_DDCI`, DEV-302): unix sockets stand in for `/dev/dvb/adapterN/{ca,sec}M`.
 
-use std::io;
-use std::os::unix::net::UnixDatagram;
+use std::io::{self, Read, Write};
+use std::os::unix::io::AsRawFd;
+use std::os::unix::net::{UnixDatagram, UnixStream};
+use std::time::Duration;
 
+use ms_ca_drivers::ddci::CiWriter;
 use ms_ca_drivers::en50221::link::{CA_CI_LINK, CA_CI_MODULE_PRESENT, CA_CI_MODULE_READY};
 use ms_ca_drivers::en50221::{CaLink, CaOpener, SlotInfo};
+use ms_tuner::{PidSet, SignalStatus, TsBuf, TuneParams, Tuner, TunerError, WaitReadable};
 
 /// Opens the fake CAM socket of the replay adapter in the device path.
 pub struct ReplayCaOpener {
@@ -46,7 +50,10 @@ impl CaOpener for ReplayCaOpener {
         let client = format!("{server}.c{adapter}");
         let _ = std::fs::remove_file(&client);
         let sock = UnixDatagram::bind(&client)?;
-        sock.connect(&server)?;
+        if let Err(error) = sock.connect(&server) {
+            let _ = std::fs::remove_file(&client);
+            return Err(error);
+        }
         // The CA worker polls on a timer, so reads must not block.
         sock.set_nonblocking(true)?;
         Ok(Box::new(ReplayCaLink { sock }))
@@ -79,9 +86,141 @@ impl CaLink for ReplayCaLink {
     }
 }
 
+/// Splits comma-separated `MINISATIP_REPLAY_DDCI` socket paths.
+pub fn parse_ddci_paths(raw: &str) -> Vec<String> {
+    raw.split(',')
+        .map(str::trim)
+        .filter(|path| !path.is_empty())
+        .map(str::to_owned)
+        .collect()
+}
+
+/// Connects a non-blocking unix stream socket standing in for `/dev/dvb/adapterN/sec0`.
+pub fn open_ddci(aid: usize, path: &str) -> io::Result<(ReplayDdciReader, ReplayDdciWriter)> {
+    ms_log::log!("DDCI opening [{}] replay {}", aid, path);
+    let stream = UnixStream::connect(path)?;
+    stream.set_nonblocking(true)?;
+    let reader = stream.try_clone()?;
+    ms_log::log!(
+        "opened DDCI adapter {} fe:{} dvr:{}",
+        aid,
+        stream.as_raw_fd(),
+        reader.as_raw_fd()
+    );
+    Ok((ReplayDdciReader::new(reader), ReplayDdciWriter::new(stream)))
+}
+
+/// Read half of the replay DDCI TS stream, presented as the CI adapter's tuner.
+pub struct ReplayDdciReader {
+    stream: UnixStream,
+    scratch: Vec<u8>,
+    eof: bool,
+}
+
+impl ReplayDdciReader {
+    fn new(stream: UnixStream) -> Self {
+        Self {
+            stream,
+            scratch: Vec::new(),
+            eof: false,
+        }
+    }
+}
+
+impl Tuner for ReplayDdciReader {
+    fn tune(&mut self, _params: &TuneParams) -> Result<(), TunerError> {
+        Ok(())
+    }
+
+    fn set_pids(&mut self, _pids: &PidSet) -> Result<(), TunerError> {
+        Ok(())
+    }
+
+    fn status(&self) -> SignalStatus {
+        SignalStatus::default()
+    }
+
+    fn wait_readable(&mut self, timeout: Duration) -> WaitReadable {
+        let cap = timeout.min(Duration::from_millis(20));
+        if self.eof {
+            std::thread::sleep(cap);
+            return WaitReadable::TimedOut;
+        }
+        #[cfg(target_os = "linux")]
+        {
+            ms_net::sys::poll_wait_readable(self.stream.as_raw_fd(), cap.as_millis() as i32)
+        }
+        #[cfg(not(target_os = "linux"))]
+        {
+            std::thread::sleep(cap.min(Duration::from_millis(5)));
+            WaitReadable::Ready
+        }
+    }
+
+    fn read(&mut self, buf: &mut TsBuf) -> Result<usize, TunerError> {
+        let want = buf.remaining_bytes();
+        if self.scratch.len() < want {
+            self.scratch.resize(want, 0);
+        }
+        match self.stream.read(&mut self.scratch[..want]) {
+            Ok(0) => {
+                self.eof = true;
+                Ok(0)
+            }
+            Ok(n) => Ok(buf.push_data(&self.scratch[..n])),
+            Err(e) if e.kind() == io::ErrorKind::WouldBlock => Ok(0),
+            Err(e) => Err(TunerError::Io(e)),
+        }
+    }
+}
+
+/// Write half of the replay DDCI TS stream (`writev` on `ad->fe`).
+pub struct ReplayDdciWriter {
+    stream: UnixStream,
+    errno: i32,
+    error: String,
+}
+
+impl ReplayDdciWriter {
+    fn new(stream: UnixStream) -> Self {
+        Self {
+            stream,
+            errno: 0,
+            error: String::new(),
+        }
+    }
+}
+
+impl CiWriter for ReplayDdciWriter {
+    fn writev(&mut self, iov: &[&[u8]]) -> isize {
+        let slices: Vec<io::IoSlice<'_>> = iov.iter().map(|s| io::IoSlice::new(s)).collect();
+        match self.stream.write_vectored(&slices) {
+            Ok(n) => n as isize,
+            Err(error) => {
+                self.errno = ms_log::errno(&error);
+                self.error = ms_log::strerror(&error);
+                -1
+            }
+        }
+    }
+
+    fn last_errno(&self) -> i32 {
+        self.errno
+    }
+
+    fn last_error(&self) -> &str {
+        &self.error
+    }
+
+    fn fd(&self) -> i32 {
+        self.stream.as_raw_fd()
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::os::unix::net::UnixListener;
 
     #[test]
     fn socket_paths_follow_the_template() {
@@ -117,6 +256,66 @@ mod tests {
         assert!(
             opener.open("/dev/dvb/adapter1/ca0").is_err(),
             "only adapter 0 without %d"
+        );
+        let missing = dir.join("missing%d");
+        let mut missing_opener = ReplayCaOpener::new(missing.display().to_string());
+        assert!(missing_opener.open("/dev/dvb/adapter0/ca0").is_err());
+        assert!(
+            !dir.join("missing0.c0").exists(),
+            "failed connect cleans up bound client socket"
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn ddci_paths_split_and_skip_empty() {
+        assert!(parse_ddci_paths("").is_empty());
+        assert_eq!(parse_ddci_paths("/tmp/ddci"), vec!["/tmp/ddci"]);
+        assert_eq!(
+            parse_ddci_paths(" /tmp/a , , /tmp/b "),
+            vec!["/tmp/a", "/tmp/b"]
+        );
+    }
+
+    #[test]
+    fn ddci_stream_round_trips_ts_and_stops_spinning_on_eof() {
+        let dir = std::env::temp_dir().join(format!("msrs-rddci-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).expect("dir");
+        let path = dir.join("ddci");
+        let listener = UnixListener::bind(&path).expect("bind");
+        let (done_tx, done_rx) = std::sync::mpsc::channel();
+        let peer = std::thread::spawn(move || {
+            let (mut stream, _) = listener.accept().expect("accept");
+            let mut pkt = [0u8; 188];
+            stream.read_exact(&mut pkt).expect("read");
+            pkt[3] &= 0x3F;
+            stream.write_all(&pkt).expect("write");
+            let _ = done_rx.recv();
+        });
+
+        let (mut reader, mut writer) =
+            open_ddci(1, &path.display().to_string()).expect("open_ddci");
+        let mut pkt = [0x22u8; 188];
+        pkt[..4].copy_from_slice(&[0x47, 0x01, 0x01, 0x90]);
+        assert_eq!(writer.writev(&[&pkt]), 188);
+
+        let mut buf = TsBuf::with_packets(4);
+        assert_eq!(
+            reader.wait_readable(Duration::from_millis(500)),
+            WaitReadable::Ready
+        );
+        let n = reader.read(&mut buf).expect("read");
+        assert_eq!(n, 188);
+        assert_eq!(buf.as_bytes()[3], 0x10);
+        let _ = done_tx.send(());
+        peer.join().expect("peer");
+
+        // Once peer closes, read observes EOF and wait_readable yields instead of spinning.
+        assert_eq!(reader.read(&mut buf).expect("eof"), 0);
+        assert_eq!(
+            reader.wait_readable(Duration::from_millis(1)),
+            WaitReadable::TimedOut
         );
         let _ = std::fs::remove_dir_all(&dir);
     }

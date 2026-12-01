@@ -32,6 +32,8 @@ pub struct Launch<'a> {
     pub workdir: &'a Path,
     /// Fake CAM socket for `MINISATIP_REPLAY_CA`.
     pub ca_socket: Option<&'a Path>,
+    /// Fake DDCI TS stream socket for `MINISATIP_REPLAY_DDCI`.
+    pub ddci_socket: Option<&'a Path>,
     /// Ports already taken by harness helpers (the fake OSCam), kept out of the RTP range.
     pub reserved: &'a [u16],
 }
@@ -93,10 +95,13 @@ impl Server {
             "-R".into(),
             launch.html.display().to_string(),
             "-e".into(),
-            if launch.adapters == 1 {
-                "0".to_owned()
-            } else {
-                format!("0-{}", launch.adapters - 1)
+            {
+                let enabled = launch.adapters + usize::from(launch.ddci_socket.is_some());
+                if enabled == 1 {
+                    "0".to_owned()
+                } else {
+                    format!("0-{}", enabled - 1)
+                }
             },
         ];
         args.extend(launch.args.iter().cloned());
@@ -104,6 +109,10 @@ impl Server {
         match launch.ca_socket {
             Some(path) => command.env("MINISATIP_REPLAY_CA", path),
             None => command.env_remove("MINISATIP_REPLAY_CA"),
+        };
+        match launch.ddci_socket {
+            Some(path) => command.env("MINISATIP_REPLAY_DDCI", path),
+            None => command.env_remove("MINISATIP_REPLAY_DDCI"),
         };
         let mut child = command
             .args(&args)

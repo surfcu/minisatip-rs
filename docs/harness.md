@@ -16,7 +16,8 @@ The script fetches `catalinii/minisatip` at the port's baseline commit `28dfd78`
 `target/upstream/minisatip` is reused),
 applies `harness/cpp-replay.patch` and builds with the replay adapter enabled. The
 patch is the only C++ change: it adds a file-backed tuner and, for those adapters, a
-fake-CAM socket in place of the CA device (`MINISATIP_REPLAY_CA`); it is off unless
+fake-CAM socket in place of the CA device (`MINISATIP_REPLAY_CA`) plus optional replay
+DDCI TS stream sockets (`MINISATIP_REPLAY_DDCI`); it is off unless
 `REPLAY=ON`. Like the Rust replay adapters, the C++ ones advertise DVB-S2/DVB-S,
 carry no frontend name and replace the local DVB adapters while a replay is set.
 
@@ -28,9 +29,10 @@ Both binaries take the capture from the same environment variables:
 | Variable | Meaning |
 |---|---|
 | `MINISATIP_REPLAY` | TS file to loop |
-| `MINISATIP_REPLAY_ADAPTERS` | Adapter count (the harness passes the scenario's `adapters`) |
+| `MINISATIP_REPLAY_ADAPTERS` | Replay tuner count (the harness passes the scenario's `adapters`) |
 | `MINISATIP_REPLAY_BITRATE` | Fixed replay rate in bit/s (see DEV-120) |
 | `MINISATIP_REPLAY_CA` | Unix datagram socket of a fake CAM for replay adapters (`%d` = adapter, else adapter 0 only); unset, replay adapters have no CA device (DEV-283) |
+| `MINISATIP_REPLAY_DDCI` | Comma-separated unix stream sockets of fake DDCI TS devices placed after the replay tuners (DEV-302) |
 
 ## Commands
 
@@ -57,7 +59,7 @@ C++ binary in slot A, so `--record` writes the oracle transcript. `--golden DIR`
 checks every run of both sides against `DIR/<scenario>.txt`; `--record` writes only
 the first run of A.
 
-The fast subset is all twenty-one scenarios in `harness/scenarios/`; CI runs it ten
+The fast subset is all twenty-five scenarios in `harness/scenarios/`; CI runs it ten
 times Rust-vs-Rust. The `cpp-reference` CI job builds the reference with the
 script above, uploads it, and runs every scenario three times C++-vs-Rust and
 against `harness/golden` (recorded from C++). If upstream no longer builds or
@@ -67,7 +69,7 @@ takes the patch, that job warns and skips the comparison.
 
 A scenario is one YAML file with `name`, `description`, `capture` (generator
 profile: `fta`, `multi`, `pmtver` or `ca`), `adapters` (default 1), `bitrate`
-(default 2 000 000), optional extra `args`, `fast`, `oscam`, `cam`, and a list of `steps`.
+(default 2 000 000), optional extra `args`, `fast`, `oscam`, `cam`, `ddci`, and a list of `steps`.
 
 The `ca` profile has the three `multi` services (without its extra PIDs 0x1ff and
 0x1fff), each with a program-level CA descriptor (CAID 0x0100), and one ECM section per cycle on PIDs 0x1f1-0x1f3. The ES stays clear: both
@@ -91,6 +93,13 @@ for the CAM init (`00400041 st=00`, the last session) before the first SETUP, as
 its last session open would otherwise race the first CA_PMT. A PMT version change is
 not a CAPMT scenario: which version a join sees depends on where in the loop it
 lands, so the CAPMT update is left to the ported unit tests.
+
+`ddci: true` (mutually exclusive with `cam: true`) adds a fake DDCI CI adapter at
+slot `adapters` backed by one `ms-fakecam` instance serving both EN50221 TPDUs
+(`MINISATIP_REPLAY_CA=<dir>/cam%d`, with only `cam<adapters>` bound so replay tuners
+skip DVBCA) and the DDCI TS stream (`MINISATIP_REPLAY_DDCI=<dir>/ddci`), and extends
+`-e` to `0-<adapters>`. Both servers run their full DDCI PID remapping, synthetic
+PAT/PMT/SDT injection and CI-side CAPMT path against the fake CAM.
 
 ```yaml
 name: fta-single
@@ -188,5 +197,5 @@ digit run; `body: length` keeps only the length and an FNV-1a hash.
 
 ## Known difference
 
-None at present: all twenty-one scenarios pass C++-vs-Rust against `harness/golden`,
+None at present: all twenty-five scenarios pass C++-vs-Rust against `harness/golden`,
 Rust-vs-Rust and C++-vs-C++ (with the reference built from the current patch).
