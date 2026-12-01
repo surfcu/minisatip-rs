@@ -195,3 +195,9 @@ A foreground line looks like
 The bracketed fields are the local timestamp with milliseconds and the thread
 name. The main thread is `main`, each adapter data-plane thread is `AD<n>`, the
 CI poller is `CA_poll`, and the listener threads use their own names.
+
+## License
+
+Licensed under the GNU General Public License, version 2 or later
+(`GPL-2.0-or-later`), matching upstream `catalinii/minisatip`. See
+[LICENSE](LICENSE) for the full text.
