@@ -212,8 +212,8 @@ Each milestone lists exit criteria. Tick only when all criteria hold.
 ### M9 — Parity hardening
 - [ ] All C++ tests ported and passing; full harness suite clean
 - [x] Soak test on the box: 7 days as tvheadend backend, no regressions (passed 2026-11-24 to 2026-12-01 on `main` `2c7ccbd`; see "Soak")
-- [ ] Memory/CPU/binary size comparison vs C++ documented
-- [ ] Decrypt-error comparison vs C++ on the main box (`scripts/decerr.py`, docs/logging-setup.md); tool in place, run pending
+- [x] Memory/CPU/binary size comparison vs C++ documented (2026-12-02, `docs/benchmarks-m9.md`: static `musl` stripped sizes 1.59–1.94 MiB default / 1.67–2.04 MiB `diag-log` across `x86_64`/`armv7`/`aarch64` vs 634 KiB dynamic C++; main-box 2× HD DDCI parity RSS 42.2 MiB vs 20.4 MiB C++ and CPU 16.09% vs 2.23% C++, with the enigma2 box flat at 11.1 MiB RSS; hot-path CPU optimization queued under M10)
+- [x] Decrypt-error comparison vs C++ on the main box (`scripts/decerr.py`, `docs/logging-setup.md`, `docs/benchmarks-m9.md`): 0.000 steady-state `nonzero_share`, 0 scrambled packets after clear, and 0 CC errors across 1.34 M Rust ES packets vs 1.19 M C++ ES packets under matching 2× HD DDCI load
 - [x] `-k` (`emulate_pids_all`) and the enigma2 path: pids=all emulation (#45), demux
   modes 1-3 (#46), enigma2 detection, FBC and `DMX_SET_SOURCE` (#47), CI routing
   (#48), log fixes (#50, #52); FTA and pids=all verified on the enigma2 box; CI routing
@@ -447,6 +447,10 @@ Unvalidated rows must be called out in release notes.
 - Verified 2026-11-19 multi-model code review items (see M10 checklist: `V-01`–`V-14` Rust port
   fixes, `U-01`–`U-09` upstream C++ `DEV-xxx` / PR candidates, `LOW` hardening and
   `ms-harness`/`ms-fakecam` hygiene)
+- Data-plane CPU optimization (`docs/benchmarks-m9.md`, 16.09% Rust vs 2.23% C++ on 2× HD DDCI):
+  evaluate `opt-level = 2` / `3` for hot crates (`ms-ts`, `ms-ca-drivers`, `ms-net`) while keeping
+  binary `< 3 MB`, cache per-adapter DDCI `ad_dd`/`dd_ad` lookup tables instead of zeroing/moving
+  32 KiB per tuner batch, and fuse per-packet `DataPlane::process` passes
 - Prometheus metrics endpoint
 - Typed config file alongside CLI flags
 - JSON status API
@@ -462,7 +466,7 @@ Unvalidated rows must be called out in release notes.
     (`aebb474`, `DEV-304`, with `2c7ccbd` kept for rollback); the enigma2 box (armv7, `-E` and
     `diag-log`, no CAM on that box) runs `main` (`2c7ccbd`) with all M9 parity/review fixes below.
   - Logs from both boxes and tvheadend go to a central Loki/Grafana host.
-- **Last session (2026-12-01/02, post-soak audit, GPL 2.0 switch, `#36` Phase C, `#1558`, `DEV-303`–`DEV-305`):** local branch stack through `rs/ca-policies` (stacked on `main` `2c7ccbd`):
+- **Last session (2026-12-01/02, post-soak audit, GPL 2.0 switch, `#36` Phase C, `#1558`, `DEV-303`–`DEV-305`, M9 benchmarks):** local branch stack through `docs/m9-benchmarks` (stacked on `main` `2c7ccbd`):
   - Audited and marked the M9 7-day standard-mix soak complete on `main` (`2c7ccbd`, 7.89 wall days
     across both boxes; 0 panics, 0 software restarts, 0 `minisatip-rs` error/warn lines, 0/72,386
     leaked idle PIDs/FDs, 0 `#63` CAM locks, 0/64,952 zero-EMM windows; see "Soak").
@@ -517,6 +521,14 @@ Unvalidated rows must be called out in release notes.
     `DdciSink`), `--ca-rejoin-debounce ms` (1024-entry capped per-`(adapter, sid)` post-leave
     debounce), and `--ca-balance slots|bw|pack` (smoothed 1 s `DdciDevice::tx_bps` balancing
     with 2 s idle decay, and same-adapter CAT/EMM affinity + active-CAM consolidation).
+  - Completed M9 C++ vs Rust comparison benchmarks on both boxes (`docs/m9-benchmarks`,
+    `docs/benchmarks-m9.md`): measured stripped static `musl` binary sizes (1.59–1.94 MiB default,
+    1.67–2.04 MiB `diag-log`, all `< 3 MB`), ran 3-phase `scripts/decerr.py` + `/proc/<pid>` CPU/RSS
+    benchmarks against C++ `v2.0.168~28dfd78` under matching 2× HD DDCI load (~10–11 Mbps partner
+    stream) confirming exact steady-state decrypt-error parity (`0.000` steady share, 0 scrambled
+    packets after clear, 0 CC errors across 1.34 M Rust vs 1.19 M C++ ES packets) while
+    identifying an actionable M10 data-plane CPU optimization target (`16.09%` vs `2.23%` CPU,
+    `42.2 MiB` vs `20.4 MiB` RSS without `--ddci-capture`; `CI_wr_8` itself only `0.33–0.37%` CPU).
 - **Prior session (2026-11-23/24, pre-soak M10 batch):** merged to `main` (`2c7ccbd`) and deployed:
   - `V-01`–`V-14` Rust port fixes (mipsel `CA_RESET`/`CA_GET_SLOT_INFO` ioctls, SRT lock order,
     non-destructive PMT parse order, `-e`-disabled slot preservation, bounded `satipc` RTSP/TCP
