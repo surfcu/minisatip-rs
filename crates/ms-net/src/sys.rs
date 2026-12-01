@@ -545,9 +545,20 @@ impl BindDevQuery for RawBindDev {
 /// Polls `fd` for readability up to `timeout_ms` (`POLLERR`/`POLLHUP` -> `ErrOrHup`).
 #[cfg(target_os = "linux")]
 pub fn poll_wait_readable(fd: RawFd, timeout_ms: i32) -> ms_tuner::WaitReadable {
+    poll_wait_events(fd, libc::POLLIN, timeout_ms)
+}
+
+/// Polls `fd` for writability up to `timeout_ms` (`POLLERR`/`POLLHUP` -> `ErrOrHup`).
+#[cfg(target_os = "linux")]
+pub fn poll_wait_writable(fd: RawFd, timeout_ms: i32) -> ms_tuner::WaitReadable {
+    poll_wait_events(fd, libc::POLLOUT, timeout_ms)
+}
+
+#[cfg(target_os = "linux")]
+fn poll_wait_events(fd: RawFd, events: libc::c_short, timeout_ms: i32) -> ms_tuner::WaitReadable {
     let mut pfd = libc::pollfd {
         fd,
-        events: libc::POLLIN,
+        events,
         revents: 0,
     };
     // SAFETY: `pfd` is a valid single-element `pollfd`.
@@ -592,6 +603,23 @@ mod tests {
                 tm.tm_sec,
                 i64::from(tm.tm_year) + 1900
             )
+        );
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn poll_wait_writable_reports_ready_and_broken_pipe() {
+        use std::os::fd::AsRawFd;
+
+        let (rx, tx) = std::io::pipe().unwrap();
+        assert_eq!(
+            poll_wait_writable(tx.as_raw_fd(), 10),
+            ms_tuner::WaitReadable::Ready
+        );
+        drop(rx);
+        assert_eq!(
+            poll_wait_writable(tx.as_raw_fd(), 10),
+            ms_tuner::WaitReadable::ErrOrHup
         );
     }
 }

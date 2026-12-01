@@ -343,29 +343,29 @@ struct PreparedDeviceMaps {
     classes: Option<Vec<u8>>,
 }
 
-/// Owned TS+PSI write payload prepared under the DDCI lock so `writev` runs unlocked.
+/// Contiguous TS+PSI write payload prepared under the DDCI lock (idle-edge null handled by writer).
 pub struct PreparedDdciWrite {
     pub dev_id: i32,
     data: Vec<u8>,
-    slices: Vec<(usize, usize)>,
     runs: Vec<(usize, usize)>,
     dd_ad: [u16; 8192],
 }
 
 impl PreparedDdciWrite {
     pub fn is_empty(&self) -> bool {
-        self.slices.is_empty()
+        self.data.is_empty()
     }
 
     pub fn total_bytes(&self) -> usize {
         self.data.len()
     }
 
-    pub fn iovecs(&self) -> Vec<&[u8]> {
-        self.slices
-            .iter()
-            .map(|&(start, len)| &self.data[start..start + len])
-            .collect()
+    pub fn as_bytes(&self) -> &[u8] {
+        &self.data
+    }
+
+    pub fn take_data(&mut self) -> Vec<u8> {
+        std::mem::take(&mut self.data)
     }
 
     pub fn runs(&self) -> &[(usize, usize)] {
@@ -1867,7 +1867,7 @@ impl Ddci {
         );
     }
 
-    /// Prepared TS+PSI payload to send via `CiWriter::writev` outside the DDCI lock.
+    /// Prepares one contiguous TS+PSI payload for the decoupled CI writer (no per-batch null tail).
     pub fn prepare_ts_write(
         &mut self,
         ad: &mut TsBuffer,
@@ -1887,34 +1887,22 @@ impl Ddci {
             return Some(PreparedDdciWrite {
                 dev_id: maps.dev_id,
                 data: Vec::new(),
-                slices: Vec::new(),
                 runs,
                 dd_ad: maps.dd_ad,
             });
         }
         let psi = self.build_psi_tail(dev, ad.id, programs);
-        let mut null_tail = [0xFFu8; DVB_FRAME];
-        null_tail[..4].copy_from_slice(&[0x47, 0x1F, 0xFF, 0x10]);
         let run_bytes: usize = runs.iter().map(|&(_, l)| l).sum();
-        let mut data = Vec::with_capacity(run_bytes + psi.len() + DVB_FRAME);
-        let mut slices = Vec::with_capacity(runs.len() + 2);
+        let mut data = Vec::with_capacity(run_bytes + psi.len());
         for &(s, l) in &runs {
-            let start = data.len();
             data.extend_from_slice(&ad.buf[s..s + l]);
-            slices.push((start, l));
         }
         if !psi.is_empty() {
-            let start = data.len();
             data.extend_from_slice(&psi);
-            slices.push((start, psi.len()));
         }
-        let start = data.len();
-        data.extend_from_slice(&null_tail);
-        slices.push((start, null_tail.len()));
         Some(PreparedDdciWrite {
             dev_id: maps.dev_id,
             data,
-            slices,
             runs,
             dd_ad: maps.dd_ad,
         })

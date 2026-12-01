@@ -1,11 +1,11 @@
 //! DDCI (`ddci.cpp`): tuner programs are remapped onto a CI adapter's CAM and
 //! back; one [`DdciHub`] mutex is shared by the threads involved (DEV-215).
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, VecDeque};
 use std::ops::{Deref, DerefMut};
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
-use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
-use std::time::Instant;
+use std::sync::{Arc, Condvar, Mutex, MutexGuard, PoisonError};
+use std::time::{Duration, Instant};
 
 use ms_ca::{CaService, ProgramTable, TablesResult};
 use ms_ca_drivers::ddci::{CiWriter, DDCI_SID, Ddci, TsBuffer};
@@ -14,12 +14,498 @@ use ms_sched::pmt::CaSink;
 use ms_ts::TsStage;
 
 const DEFAULT_LOG: u32 = ms_log::LOG_DDCI;
+const DVB_FRAME: usize = 188;
+/// 32 TS packets = 6,016 bytes = 47 * 128 bytes (FPGA DMA alignment quantum).
+const COALESCE_TARGET_BYTES: usize = 32 * DVB_FRAME;
+/// 256 TS packets = 48,128 bytes = 376 * 128 bytes (matches ddbridge DMA buffer).
+const MAX_WRITE_CHUNK_BYTES: usize = 256 * DVB_FRAME;
+/// Per-CI write queue cap (~140 ms at 60 Mbps) before evicting oldest stale batches.
+const MAX_CI_QUEUE_BYTES: usize = 1024 * 1024;
+/// Upper bound for micro-coalescing small batches before an idle-edge null flush.
+const COALESCE_WAIT: Duration = Duration::from_micros(1500);
+/// Maximum retry window on persistent EAGAIN/short writes before dropping a chunk.
+const WRITE_STALL_TIMEOUT: Duration = Duration::from_millis(200);
+const DROP_LOG_GAP: Duration = Duration::from_secs(5);
+#[cfg(target_os = "linux")]
+const POLLOUT_SLICE_MS: i32 = 5;
+
+const NULL_PACKET: [u8; DVB_FRAME] = {
+    let mut pkt = [0xFFu8; DVB_FRAME];
+    pkt[0] = 0x47;
+    pkt[1] = 0x1F;
+    pkt[2] = 0xFF;
+    pkt[3] = 0x10;
+    pkt
+};
+
+#[cfg(test)]
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub(crate) struct CiWriterStats {
+    pub writes: u64,
+    pub null_flushes: u64,
+    pub payload_bytes: u64,
+    pub dropped_batches: u64,
+    pub dropped_bytes: u64,
+    pub queued_bytes: usize,
+}
+
+#[derive(Default)]
+struct CiWriteQueue {
+    queue: VecDeque<Vec<u8>>,
+    queued_bytes: usize,
+    closed: bool,
+    exited: bool,
+    flush_req: u64,
+    flush_done: u64,
+    dropped_batches: u64,
+    dropped_bytes: u64,
+    last_drop_log: Option<Instant>,
+    writes: u64,
+    null_flushes: u64,
+    payload_bytes: u64,
+}
+
+struct CiWriteShared {
+    state: Mutex<CiWriteQueue>,
+    cvar: Condvar,
+}
+
+impl CiWriteShared {
+    fn new() -> Self {
+        Self {
+            state: Mutex::new(CiWriteQueue::default()),
+            cvar: Condvar::new(),
+        }
+    }
+
+    fn is_closed(&self) -> bool {
+        self.state
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .closed
+    }
+}
+
+/// Decoupled per-CI writer thread: coalesces batches and appends `0x1FFF` only on idle edges.
+struct CiWriterTask {
+    dev: usize,
+    shared: Arc<CiWriteShared>,
+    thread: Mutex<Option<std::thread::JoinHandle<()>>>,
+}
+
+impl CiWriterTask {
+    fn spawn(
+        dev: usize,
+        writer: Box<dyn CiWriter + Send>,
+        coalesce_wait: Duration,
+    ) -> Result<Self, (std::io::Error, Box<dyn CiWriter + Send>)> {
+        let shared = Arc::new(CiWriteShared::new());
+        let worker_shared = Arc::clone(&shared);
+        let writer_slot = Arc::new(Mutex::new(Some(writer)));
+        let worker_slot = Arc::clone(&writer_slot);
+        let spawned = std::thread::Builder::new()
+            .name(format!("CI_wr_{dev}"))
+            .spawn(move || {
+                let ci = worker_slot
+                    .lock()
+                    .unwrap_or_else(PoisonError::into_inner)
+                    .take()
+                    .expect("writer present");
+                run_ci_writer(dev, ci, worker_shared, coalesce_wait);
+            });
+        match spawned {
+            Ok(handle) => Ok(Self {
+                dev,
+                shared,
+                thread: Mutex::new(Some(handle)),
+            }),
+            Err(err) => {
+                let ci = writer_slot
+                    .lock()
+                    .unwrap_or_else(PoisonError::into_inner)
+                    .take()
+                    .expect("writer returned on spawn failure");
+                Err((err, ci))
+            }
+        }
+    }
+
+    fn enqueue(&self, payload: Vec<u8>) {
+        if payload.is_empty() {
+            return;
+        }
+        let mut q = self
+            .shared
+            .state
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        if q.closed {
+            return;
+        }
+        let mut evicted_batches = 0u64;
+        let mut evicted_bytes = 0u64;
+        while !q.queue.is_empty()
+            && q.queued_bytes.saturating_add(payload.len()) > MAX_CI_QUEUE_BYTES
+        {
+            let Some(old) = q.queue.pop_front() else {
+                break;
+            };
+            q.queued_bytes = q.queued_bytes.saturating_sub(old.len());
+            evicted_batches += 1;
+            evicted_bytes += old.len() as u64;
+        }
+        if evicted_batches > 0 {
+            q.dropped_batches = q.dropped_batches.saturating_add(evicted_batches);
+            q.dropped_bytes = q.dropped_bytes.saturating_add(evicted_bytes);
+            let now = Instant::now();
+            if q.last_drop_log
+                .is_none_or(|prev| now.duration_since(prev) >= DROP_LOG_GAP)
+            {
+                q.last_drop_log = Some(now);
+                ms_log::log!(
+                    "DDCI {}: write queue full ({} B cap), dropped {} batches ({} B total)",
+                    self.dev,
+                    MAX_CI_QUEUE_BYTES,
+                    q.dropped_batches,
+                    q.dropped_bytes
+                );
+            }
+        }
+        q.queued_bytes = q.queued_bytes.saturating_add(payload.len());
+        q.queue.push_back(payload);
+        self.shared.cvar.notify_all();
+    }
+
+    #[cfg(test)]
+    fn flush(&self) {
+        let mut q = self
+            .shared
+            .state
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        let target = q.flush_req.saturating_add(1);
+        q.flush_req = target;
+        self.shared.cvar.notify_all();
+        while !q.exited && q.flush_done < target {
+            q = self
+                .shared
+                .cvar
+                .wait(q)
+                .unwrap_or_else(PoisonError::into_inner);
+        }
+    }
+
+    #[cfg(test)]
+    fn stats(&self) -> CiWriterStats {
+        let q = self
+            .shared
+            .state
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        CiWriterStats {
+            writes: q.writes,
+            null_flushes: q.null_flushes,
+            payload_bytes: q.payload_bytes,
+            dropped_batches: q.dropped_batches,
+            dropped_bytes: q.dropped_bytes,
+            queued_bytes: q.queued_bytes,
+        }
+    }
+}
+
+impl Drop for CiWriterTask {
+    fn drop(&mut self) {
+        let handle = self
+            .thread
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .take();
+        let mut q = self
+            .shared
+            .state
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        q.closed = true;
+        self.shared.cvar.notify_all();
+        let Some(handle) = handle else {
+            return;
+        };
+        let deadline = Instant::now() + ms_net::dataplane::SHUTDOWN_JOIN_TIMEOUT;
+        while !q.exited {
+            let Some(rem) = deadline.checked_duration_since(Instant::now()) else {
+                break;
+            };
+            let (guard, wait) = self
+                .shared
+                .cvar
+                .wait_timeout(q, rem)
+                .unwrap_or_else(PoisonError::into_inner);
+            q = guard;
+            if wait.timed_out() {
+                break;
+            }
+        }
+        if q.exited {
+            drop(q);
+            let _ = handle.join();
+        } else {
+            ms_log::log!(
+                "DDCI {} writer thread did not exit within {} ms, detaching",
+                self.dev,
+                ms_net::dataplane::SHUTDOWN_JOIN_TIMEOUT.as_millis()
+            );
+        }
+    }
+}
+
+#[derive(Clone)]
+enum CiWriterHandle {
+    Async(Arc<CiWriterTask>),
+    Sync(Arc<Mutex<Box<dyn CiWriter + Send>>>),
+}
+
+impl CiWriterHandle {
+    fn spawn(dev: usize, writer: Box<dyn CiWriter + Send>, coalesce_wait: Duration) -> Self {
+        match CiWriterTask::spawn(dev, writer, coalesce_wait) {
+            Ok(task) => Self::Async(Arc::new(task)),
+            Err((err, writer)) => {
+                ms_log::log!(
+                    "ddci_open_device: failed to spawn writer thread for DDCI {}: {}; falling back to synchronous writes",
+                    dev,
+                    err
+                );
+                Self::Sync(Arc::new(Mutex::new(writer)))
+            }
+        }
+    }
+
+    fn enqueue(&self, dev: usize, mut payload: Vec<u8>) {
+        if payload.is_empty() {
+            return;
+        }
+        match self {
+            Self::Async(task) => task.enqueue(payload),
+            Self::Sync(writer) => {
+                payload.extend_from_slice(&NULL_PACKET);
+                let mut ci = writer.lock().unwrap_or_else(PoisonError::into_inner);
+                write_chunk_sync(&mut **ci, dev, &payload);
+            }
+        }
+    }
+
+    #[cfg(test)]
+    fn flush(&self) {
+        if let Self::Async(task) = self {
+            task.flush();
+        }
+    }
+
+    #[cfg(test)]
+    fn stats(&self) -> CiWriterStats {
+        match self {
+            Self::Async(task) => task.stats(),
+            Self::Sync(_) => CiWriterStats::default(),
+        }
+    }
+}
+
+struct ExitGuard(Arc<CiWriteShared>);
+
+impl Drop for ExitGuard {
+    fn drop(&mut self) {
+        let mut q = self.0.state.lock().unwrap_or_else(PoisonError::into_inner);
+        q.exited = true;
+        q.flush_done = q.flush_req;
+        self.0.cvar.notify_all();
+    }
+}
+
+fn drain_into(q: &mut CiWriteQueue, scratch: &mut Vec<u8>) {
+    while let Some(front) = q.queue.front() {
+        if !scratch.is_empty() && scratch.len() + front.len() > MAX_WRITE_CHUNK_BYTES {
+            break;
+        }
+        let Some(chunk) = q.queue.pop_front() else {
+            break;
+        };
+        q.queued_bytes = q.queued_bytes.saturating_sub(chunk.len());
+        scratch.extend_from_slice(&chunk);
+    }
+}
+
+fn run_ci_writer(
+    dev: usize,
+    mut ci: Box<dyn CiWriter + Send>,
+    shared: Arc<CiWriteShared>,
+    coalesce_wait: Duration,
+) {
+    let _exit = ExitGuard(Arc::clone(&shared));
+    let mut scratch = Vec::with_capacity(COALESCE_TARGET_BYTES + DVB_FRAME);
+    loop {
+        let (going_idle, drained_flush, payload_len) = {
+            let mut q = shared.state.lock().unwrap_or_else(PoisonError::into_inner);
+            while q.queue.is_empty() && !q.closed {
+                if q.flush_done < q.flush_req {
+                    q.flush_done = q.flush_req;
+                    shared.cvar.notify_all();
+                }
+                q = shared.cvar.wait(q).unwrap_or_else(PoisonError::into_inner);
+            }
+            if q.queue.is_empty() && q.closed {
+                break;
+            }
+            scratch.clear();
+            drain_into(&mut q, &mut scratch);
+            if scratch.len() < COALESCE_TARGET_BYTES
+                && q.queue.is_empty()
+                && !q.closed
+                && q.flush_done == q.flush_req
+                && !coalesce_wait.is_zero()
+            {
+                let deadline = Instant::now() + coalesce_wait;
+                while scratch.len() < COALESCE_TARGET_BYTES
+                    && !q.closed
+                    && q.flush_done == q.flush_req
+                {
+                    drain_into(&mut q, &mut scratch);
+                    if scratch.len() >= COALESCE_TARGET_BYTES || !q.queue.is_empty() {
+                        break;
+                    }
+                    let Some(rem) = deadline.checked_duration_since(Instant::now()) else {
+                        break;
+                    };
+                    let (guard, wait) = shared
+                        .cvar
+                        .wait_timeout(q, rem)
+                        .unwrap_or_else(PoisonError::into_inner);
+                    q = guard;
+                    drain_into(&mut q, &mut scratch);
+                    if wait.timed_out() || !q.queue.is_empty() {
+                        break;
+                    }
+                }
+            }
+            let going_idle = q.queue.is_empty();
+            let drained_flush = if going_idle { q.flush_req } else { 0 };
+            (going_idle, drained_flush, scratch.len())
+        };
+        // Append one 0x1FFF null packet only on active-to-idle edges (#1437/#1447, DEV-304).
+        if going_idle {
+            scratch.extend_from_slice(&NULL_PACKET);
+        }
+        write_chunk(&mut *ci, dev, &scratch, &shared);
+        let mut q = shared.state.lock().unwrap_or_else(PoisonError::into_inner);
+        q.writes = q.writes.saturating_add(1);
+        q.payload_bytes = q.payload_bytes.saturating_add(payload_len as u64);
+        if going_idle {
+            q.null_flushes = q.null_flushes.saturating_add(1);
+        }
+        if drained_flush > q.flush_done {
+            q.flush_done = drained_flush;
+            shared.cvar.notify_all();
+        }
+    }
+}
+
+fn log_incomplete(ci: &dyn CiWriter, dev: usize, rb: isize, total: usize) {
+    ms_log::log!(
+        "ddci_process_ts: write incomplete to DDCI {},fd {}, wrote {} out of {} (iop 1), errno {}: {}",
+        dev,
+        ci.fd(),
+        rb,
+        total,
+        ci.last_errno(),
+        ci.last_error()
+    );
+}
+
+fn wait_writable(ci: &dyn CiWriter, shared: &Arc<CiWriteShared>) -> bool {
+    if shared.is_closed() {
+        return false;
+    }
+    #[cfg(target_os = "linux")]
+    {
+        let fd = ci.fd();
+        if fd >= 0 {
+            return !matches!(
+                ms_net::sys::poll_wait_writable(fd, POLLOUT_SLICE_MS),
+                ms_tuner::WaitReadable::ErrOrHup
+            );
+        }
+    }
+    #[cfg(not(target_os = "linux"))]
+    let _ = ci;
+    std::thread::sleep(Duration::from_millis(1));
+    !shared.is_closed()
+}
+
+fn write_chunk(ci: &mut dyn CiWriter, dev: usize, buf: &[u8], shared: &Arc<CiWriteShared>) {
+    let total = buf.len();
+    let mut sent = 0usize;
+    let mut stall_since: Option<Instant> = None;
+    while sent < total {
+        let slice = &buf[sent..];
+        ms_log::debugm_hot!(
+            "writing {} bytes to DDCI device {}, fd {}, sock {}",
+            slice.len(),
+            dev,
+            ci.fd(),
+            ci.socket()
+        );
+        let rb = ci.writev(&[slice]);
+        if rb > 0 {
+            sent = sent.saturating_add(rb as usize).min(total);
+            stall_since = None;
+            if sent == total {
+                return;
+            }
+            if !wait_writable(ci, shared) {
+                log_incomplete(ci, dev, sent as isize, total);
+                return;
+            }
+            continue;
+        }
+        let err = ci.last_errno();
+        let retryable =
+            rb < 0 && (err == libc::EAGAIN || err == libc::EWOULDBLOCK || err == libc::EINTR);
+        if !retryable {
+            let reported = if sent > 0 { sent as isize } else { rb };
+            log_incomplete(ci, dev, reported, total);
+            return;
+        }
+        let since = *stall_since.get_or_insert_with(Instant::now);
+        if since.elapsed() >= WRITE_STALL_TIMEOUT || shared.is_closed() {
+            let reported = if sent > 0 { sent as isize } else { rb };
+            log_incomplete(ci, dev, reported, total);
+            return;
+        }
+        if err != libc::EINTR && !wait_writable(ci, shared) {
+            let reported = if sent > 0 { sent as isize } else { rb };
+            log_incomplete(ci, dev, reported, total);
+            return;
+        }
+    }
+}
+
+fn write_chunk_sync(ci: &mut dyn CiWriter, dev: usize, buf: &[u8]) {
+    ms_log::debugm_hot!(
+        "writing {} bytes to DDCI device {}, fd {}, sock {}",
+        buf.len(),
+        dev,
+        ci.fd(),
+        ci.socket()
+    );
+    let rb = ci.writev(&[buf]);
+    if rb != buf.len() as isize {
+        log_incomplete(ci, dev, rb, buf.len());
+    }
+}
 
 /// Shared DDCI state.
 pub struct DdciState {
     pub ddci: Ddci,
     pub programs: ProgramTable,
-    writers: BTreeMap<usize, Arc<Mutex<Box<dyn CiWriter + Send>>>>,
+    writers: BTreeMap<usize, CiWriterHandle>,
     origin: Instant,
 }
 
@@ -158,15 +644,46 @@ impl DdciHub {
 
     /// `ddci_open_device`: CI adapter `aid` writes to its CAM through `writer`.
     pub fn open_device(&self, aid: usize, writer: Box<dyn CiWriter + Send>, disable_cat: bool) {
-        let mut state = self.lock();
-        state.ddci.create_adapter(aid as u16);
-        let mut device = ms_ca_drivers::ddci::DdciDevice::opened(aid as i32);
-        // The option parser already logged it, as `disable_cat_adapters` does.
-        device.disable_cat = disable_cat;
-        state.ddci.devices.insert(aid, device);
-        state.ddci.bump_sync_version();
-        state.ddci.post_tune_ci(aid as u16);
-        state.writers.insert(aid, Arc::new(Mutex::new(writer)));
+        self.open_device_with_coalesce(aid, writer, disable_cat, COALESCE_WAIT);
+    }
+
+    fn open_device_with_coalesce(
+        &self,
+        aid: usize,
+        writer: Box<dyn CiWriter + Send>,
+        disable_cat: bool,
+        coalesce_wait: Duration,
+    ) {
+        let handle = CiWriterHandle::spawn(aid, writer, coalesce_wait);
+        let old = {
+            let mut state = self.lock();
+            state.ddci.create_adapter(aid as u16);
+            let mut device = ms_ca_drivers::ddci::DdciDevice::opened(aid as i32);
+            // The option parser already logged it, as `disable_cat_adapters` does.
+            device.disable_cat = disable_cat;
+            state.ddci.devices.insert(aid, device);
+            state.ddci.bump_sync_version();
+            state.ddci.post_tune_ci(aid as u16);
+            state.writers.insert(aid, handle)
+        };
+        drop(old);
+    }
+
+    #[cfg(test)]
+    pub(crate) fn flush_writers(&self) {
+        let writers: Vec<CiWriterHandle> = {
+            let state = self.lock_stage();
+            state.writers.values().cloned().collect()
+        };
+        for writer in writers {
+            writer.flush();
+        }
+    }
+
+    #[cfg(test)]
+    pub(crate) fn writer_stats(&self, aid: usize) -> CiWriterStats {
+        let writer = self.lock_stage().writers.get(&aid).cloned();
+        writer.map_or_else(CiWriterStats::default, |w| w.stats())
     }
 
     /// `(adapter, pid)` pairs DDCI subscribed with `DDCI_SID`.
@@ -248,54 +765,29 @@ impl TsStage for DdciStage {
             rlen,
         };
         for dev in devices {
-            let (prepared, writer) = {
+            let (payload, writer) = {
                 let mut guard = self.hub.lock_stage();
                 let state = &mut *guard;
                 state.ddci.now_ms = state.origin.elapsed().as_millis() as u64;
-                let Some(prepared) = state
-                    .ddci
-                    .prepare_ts_write(&mut ts, dev, &mut state.programs)
+                let Some(mut prepared) =
+                    state
+                        .ddci
+                        .prepare_ts_write(&mut ts, dev, &mut state.programs)
                 else {
                     continue;
                 };
+                let payload = prepared.take_data();
                 let writer = state.writers.get(&dev).cloned();
-                if prepared.is_empty() || writer.is_none() {
-                    state.ddci.finish_ts_write(dev, &mut ts, prepared);
+                state.ddci.finish_ts_write(dev, &mut ts, prepared);
+                if payload.is_empty() {
                     continue;
                 }
-                (prepared, writer.expect("writer present"))
+                let Some(writer) = writer else {
+                    continue;
+                };
+                (payload, writer)
             };
-            let dev_id = prepared.dev_id;
-            let bytes = prepared.total_bytes();
-            {
-                let mut ci = writer.lock().unwrap_or_else(PoisonError::into_inner);
-                let iov = prepared.iovecs();
-                ms_log::debugm_hot!(
-                    "writing {} bytes to DDCI device {}, fd {}, sock {}",
-                    bytes,
-                    dev_id,
-                    ci.fd(),
-                    ci.socket()
-                );
-                let rb = ci.writev(&iov);
-                if rb != bytes as isize {
-                    ms_log::log!(
-                        "ddci_process_ts: write incomplete to DDCI {},fd {}, wrote {} out of {} (iop {}{}), errno {}: {}",
-                        dev_id,
-                        ci.fd(),
-                        rb,
-                        bytes,
-                        iov.len(),
-                        if iov.len() > 1024 { " > IOV_MAX" } else { "" },
-                        ci.last_errno(),
-                        ci.last_error()
-                    );
-                }
-            }
-            self.hub
-                .lock_stage()
-                .ddci
-                .finish_ts_write(dev, &mut ts, prepared);
+            writer.enqueue(dev, payload);
         }
         if ts.rlen > rlen {
             ms_log::diag::count_batch_growth(i64::from(self.aid), ts.rlen as u64);
@@ -527,8 +1019,14 @@ pub mod linux {
 
     impl CiWriter for DdciWriter {
         fn writev(&mut self, iov: &[&[u8]]) -> isize {
-            let slices: Vec<io::IoSlice<'_>> = iov.iter().map(|s| io::IoSlice::new(s)).collect();
-            match self.file.write_vectored(&slices) {
+            let res = if iov.len() == 1 {
+                self.file.write(iov[0])
+            } else {
+                let slices: Vec<io::IoSlice<'_>> =
+                    iov.iter().map(|s| io::IoSlice::new(s)).collect();
+                self.file.write_vectored(&slices)
+            };
+            match res {
                 Ok(n) => n as isize,
                 Err(error) => {
                     self.errno = ms_log::errno(&error);
@@ -1361,6 +1859,7 @@ mod growth_tests {
                 set_pid_ts(p, 1000);
             }
             stage.process_buf(&mut batch, 2000 * 188);
+            hub.flush_writers();
             assert_eq!(batch.len() % 188, 0);
             delivered += batch.chunks(188).filter(|p| pid_from_ts(p) == 1000).count();
         }
@@ -1671,5 +2170,365 @@ mod growth_tests {
         *lock.lock().unwrap() = true;
         cvar.notify_all();
         worker.join().unwrap();
+    }
+
+    #[test]
+    fn ci_writer_coalesces_small_batches_and_emits_single_idle_edge_null() {
+        type RecordedWrites = Arc<Mutex<Vec<(usize, Vec<u8>)>>>;
+        struct RecordingWriter {
+            calls: RecordedWrites,
+        }
+        impl CiWriter for RecordingWriter {
+            fn writev(&mut self, iov: &[&[u8]]) -> isize {
+                let mut flat = Vec::new();
+                for part in iov {
+                    flat.extend_from_slice(part);
+                }
+                let n = flat.len();
+                self.calls.lock().unwrap().push((iov.len(), flat));
+                n as isize
+            }
+        }
+
+        let hub = DdciHub::new();
+        let calls: RecordedWrites = Arc::new(Mutex::new(Vec::new()));
+        hub.open_device_with_coalesce(
+            1,
+            Box::new(RecordingWriter {
+                calls: Arc::clone(&calls),
+            }),
+            true,
+            Duration::from_millis(25),
+        );
+        let ddci_pid = hub.lock().ddci.add_pid_mapping_table(0, 1000, 1, 1, false) as u16;
+        let mut stage = DdciStage::new(hub.clone(), 0);
+
+        // Push 5 tiny 4-packet batches (20 packets < 32-packet quantum) back-to-back.
+        for batch_idx in 0..5u8 {
+            let mut batch = vec![batch_idx; 4 * 188];
+            for (k, pkt) in batch.as_chunks_mut::<188>().0.iter_mut().enumerate() {
+                pkt[0] = 0x47;
+                pkt[3] = 0x10 | (k as u8);
+                set_pid_ts(pkt, 1000);
+            }
+            stage.process_buf(&mut batch, 8 * 188);
+        }
+        hub.flush_writers();
+
+        let recorded = calls.lock().unwrap();
+        assert_eq!(recorded.len(), 1, "5 small batches coalesce into 1 write");
+        assert_eq!(recorded[0].0, 1, "written as one contiguous slice");
+        let (pkts, rem) = recorded[0].1.as_chunks::<188>();
+        assert!(rem.is_empty());
+        assert_eq!(pkts.len(), 21, "20 real packets + 1 idle-edge null packet");
+        assert!(
+            pkts[..20].iter().all(|p| pid_from_ts(p) == ddci_pid),
+            "zero intermediate null packets before the idle edge"
+        );
+        assert_eq!(pid_from_ts(&pkts[20]), 0x1FFF);
+        assert_eq!(pkts[20][3], 0x10);
+        let stats = hub.writer_stats(1);
+        assert_eq!(stats.writes, 1);
+        assert_eq!(stats.null_flushes, 1);
+        assert_eq!(stats.payload_bytes, 20 * 188);
+        assert_eq!(stats.dropped_batches, 0);
+    }
+
+    #[test]
+    fn ci_writer_emits_zero_intermediate_nulls_across_chained_chunks() {
+        struct GatedRecorder {
+            gate_first: bool,
+            entered: Arc<(Mutex<bool>, Condvar)>,
+            release: Arc<(Mutex<bool>, Condvar)>,
+            calls: Arc<Mutex<Vec<Vec<u8>>>>,
+        }
+        impl CiWriter for GatedRecorder {
+            fn writev(&mut self, iov: &[&[u8]]) -> isize {
+                assert_eq!(iov.len(), 1, "contiguous single-slice write");
+                let data = iov[0].to_vec();
+                self.calls.lock().unwrap().push(data.clone());
+                if self.gate_first {
+                    self.gate_first = false;
+                    let (lock, cvar) = &*self.entered;
+                    *lock.lock().unwrap() = true;
+                    cvar.notify_all();
+                    let (lock, cvar) = &*self.release;
+                    let mut go = lock.lock().unwrap();
+                    while !*go {
+                        let (guard, wait) = cvar.wait_timeout(go, Duration::from_secs(3)).unwrap();
+                        go = guard;
+                        if wait.timed_out() {
+                            break;
+                        }
+                    }
+                }
+                data.len() as isize
+            }
+        }
+
+        let hub = DdciHub::new();
+        let entered = Arc::new((Mutex::new(false), Condvar::new()));
+        let release = Arc::new((Mutex::new(false), Condvar::new()));
+        let calls = Arc::new(Mutex::new(Vec::new()));
+        hub.open_device_with_coalesce(
+            1,
+            Box::new(GatedRecorder {
+                gate_first: true,
+                entered: Arc::clone(&entered),
+                release: Arc::clone(&release),
+                calls: Arc::clone(&calls),
+            }),
+            true,
+            Duration::ZERO,
+        );
+        let ddci_pid = hub.lock().ddci.add_pid_mapping_table(0, 1000, 1, 1, false) as u16;
+        let mut stage = DdciStage::new(hub.clone(), 0);
+
+        let make_batch = |pkts: usize| -> Vec<u8> {
+            let mut batch = vec![0xAAu8; pkts * 188];
+            for pkt in batch.as_chunks_mut::<188>().0 {
+                pkt[0] = 0x47;
+                pkt[3] = 0x10;
+                set_pid_ts(pkt, 1000);
+            }
+            batch
+        };
+
+        // Sentinel batch holds the writer open so subsequent batches queue up behind it.
+        let mut sentinel = make_batch(1);
+        stage.process_buf(&mut sentinel, 4 * 188);
+        {
+            let (lock, cvar) = &*entered;
+            let mut inside = lock.lock().unwrap();
+            while !*inside {
+                let (guard, wait) = cvar.wait_timeout(inside, Duration::from_secs(2)).unwrap();
+                inside = guard;
+                assert!(!wait.timed_out(), "sentinel writev did not start");
+            }
+        }
+
+        // Enqueue 300 packets (100 * 3 > 256-packet MAX_WRITE_CHUNK_BYTES) while writer is busy.
+        for _ in 0..3 {
+            let mut b = make_batch(100);
+            stage.process_buf(&mut b, 128 * 188);
+        }
+
+        {
+            let (lock, cvar) = &*release;
+            *lock.lock().unwrap() = true;
+            cvar.notify_all();
+        }
+        hub.flush_writers();
+
+        let recorded = calls.lock().unwrap();
+        // Call 0: sentinel (1 + 1 null); Call 1: 200 real pkts (0 nulls, queue non-empty); Call 2: 100 + 1 null.
+        assert_eq!(recorded.len(), 3, "sentinel + 2 chained chunks");
+        let (chunk1, rem1) = recorded[1].as_chunks::<188>();
+        assert!(rem1.is_empty());
+        assert_eq!(
+            chunk1.len(),
+            200,
+            "first chained chunk fits 200 <= 256 pkts"
+        );
+        assert!(
+            chunk1.iter().all(|p| pid_from_ts(p) == ddci_pid),
+            "zero null packets emitted while queue remained non-empty"
+        );
+        let (chunk2, rem2) = recorded[2].as_chunks::<188>();
+        assert!(rem2.is_empty());
+        assert_eq!(
+            chunk2.len(),
+            101,
+            "final chunk emits 100 real + 1 idle-edge null"
+        );
+        assert!(chunk2[..100].iter().all(|p| pid_from_ts(p) == ddci_pid));
+        assert_eq!(pid_from_ts(&chunk2[100]), 0x1FFF);
+        let stats = hub.writer_stats(1);
+        assert_eq!(stats.writes, 3);
+        assert_eq!(stats.null_flushes, 2);
+    }
+
+    #[test]
+    fn ci_writer_retries_eagain_and_partial_writes_without_dropping_packets() {
+        struct FlakyWriter {
+            step: usize,
+            errno: i32,
+            received: Arc<Mutex<Vec<u8>>>,
+        }
+        impl CiWriter for FlakyWriter {
+            fn writev(&mut self, iov: &[&[u8]]) -> isize {
+                assert_eq!(iov.len(), 1);
+                let buf = iov[0];
+                self.step += 1;
+                match self.step {
+                    1 | 2 => {
+                        self.errno = libc::EAGAIN;
+                        -1
+                    }
+                    3 => {
+                        let half = (buf.len() / 2).max(1);
+                        self.received
+                            .lock()
+                            .unwrap()
+                            .extend_from_slice(&buf[..half]);
+                        self.errno = 0;
+                        half as isize
+                    }
+                    4 => {
+                        self.errno = libc::EAGAIN;
+                        -1
+                    }
+                    _ => {
+                        self.received.lock().unwrap().extend_from_slice(buf);
+                        self.errno = 0;
+                        buf.len() as isize
+                    }
+                }
+            }
+
+            fn last_errno(&self) -> i32 {
+                self.errno
+            }
+
+            fn last_error(&self) -> &str {
+                "Resource temporarily unavailable"
+            }
+        }
+
+        let hub = DdciHub::new();
+        let received = Arc::new(Mutex::new(Vec::new()));
+        hub.open_device_with_coalesce(
+            1,
+            Box::new(FlakyWriter {
+                step: 0,
+                errno: 0,
+                received: Arc::clone(&received),
+            }),
+            true,
+            Duration::ZERO,
+        );
+        let ddci_pid = hub.lock().ddci.add_pid_mapping_table(0, 1000, 1, 1, false) as u16;
+        let mut stage = DdciStage::new(hub.clone(), 0);
+
+        let mut batch = vec![0u8; 8 * 188];
+        for (i, pkt) in batch.as_chunks_mut::<188>().0.iter_mut().enumerate() {
+            pkt[0] = 0x47;
+            pkt[3] = 0x10 | (i as u8);
+            pkt[4] = i as u8;
+            set_pid_ts(pkt, 1000);
+        }
+        stage.process_buf(&mut batch, 16 * 188);
+        hub.flush_writers();
+
+        let got = received.lock().unwrap();
+        assert_eq!(
+            got.len(),
+            9 * 188,
+            "all 8 real packets + 1 idle-edge null delivered"
+        );
+        for (i, pkt) in got[..8 * 188].as_chunks::<188>().0.iter().enumerate() {
+            assert_eq!(pid_from_ts(pkt), ddci_pid);
+            assert_eq!(pkt[4], i as u8, "packet {i} intact across partial write");
+        }
+        assert_eq!(pid_from_ts(&got[8 * 188..]), 0x1FFF);
+    }
+
+    #[test]
+    fn ci_writer_bounds_queue_and_keeps_mapped_tuner_nonblocking_while_stalled() {
+        struct StalledWriter {
+            entered: Arc<(Mutex<bool>, Condvar)>,
+            release: Arc<(Mutex<bool>, Condvar)>,
+            received_bytes: Arc<Mutex<usize>>,
+        }
+        impl CiWriter for StalledWriter {
+            fn writev(&mut self, iov: &[&[u8]]) -> isize {
+                {
+                    let (lock, cvar) = &*self.entered;
+                    let mut inside = lock.lock().unwrap();
+                    if !*inside {
+                        *inside = true;
+                        cvar.notify_all();
+                    }
+                }
+                let (lock, cvar) = &*self.release;
+                let mut go = lock.lock().unwrap();
+                while !*go {
+                    let (guard, wait) = cvar.wait_timeout(go, Duration::from_secs(3)).unwrap();
+                    go = guard;
+                    if wait.timed_out() {
+                        break;
+                    }
+                }
+                let n: usize = iov.iter().map(|p| p.len()).sum();
+                assert_eq!(n % 188, 0, "eviction preserves 188-byte packet framing");
+                *self.received_bytes.lock().unwrap() += n;
+                n as isize
+            }
+        }
+
+        let hub = DdciHub::new();
+        let entered = Arc::new((Mutex::new(false), Condvar::new()));
+        let release = Arc::new((Mutex::new(false), Condvar::new()));
+        let received_bytes = Arc::new(Mutex::new(0usize));
+        hub.open_device_with_coalesce(
+            1,
+            Box::new(StalledWriter {
+                entered: Arc::clone(&entered),
+                release: Arc::clone(&release),
+                received_bytes: Arc::clone(&received_bytes),
+            }),
+            true,
+            Duration::ZERO,
+        );
+        let _ddci_pid = hub.lock().ddci.add_pid_mapping_table(0, 1000, 1, 1, false);
+        let mut mapped = DdciStage::new(hub.clone(), 0);
+
+        let mut first = vec![0x11u8; 188];
+        first[0] = 0x47;
+        first[3] = 0x10;
+        set_pid_ts(&mut first, 1000);
+        mapped.process_buf(&mut first, 4 * 188);
+
+        {
+            let (lock, cvar) = &*entered;
+            let mut inside = lock.lock().unwrap();
+            while !*inside {
+                let (guard, wait) = cvar.wait_timeout(inside, Duration::from_secs(2)).unwrap();
+                inside = guard;
+                assert!(!wait.timed_out(), "writer did not stall");
+            }
+        }
+
+        // Push > 1 MiB through the MAPPED tuner stage while CI writev is blocked: must stay non-blocking & capped.
+        let t0 = Instant::now();
+        for _ in 0..40 {
+            let mut batch = vec![0x22u8; 200 * 188];
+            for pkt in batch.as_chunks_mut::<188>().0 {
+                pkt[0] = 0x47;
+                pkt[3] = 0x10;
+                set_pid_ts(pkt, 1000);
+            }
+            mapped.process_buf(&mut batch, 256 * 188);
+        }
+        assert!(
+            t0.elapsed() < Duration::from_millis(200),
+            "mapped tuner stage stalled on blocked CI writer: {:?}",
+            t0.elapsed()
+        );
+        let stats = hub.writer_stats(1);
+        assert!(
+            stats.queued_bytes <= MAX_CI_QUEUE_BYTES,
+            "queue exceeded cap: {}",
+            stats.queued_bytes
+        );
+        assert!(stats.dropped_batches > 0, "oldest batches evicted at cap");
+
+        {
+            let (lock, cvar) = &*release;
+            *lock.lock().unwrap() = true;
+            cvar.notify_all();
+        }
+        hub.flush_writers();
+        assert!(*received_bytes.lock().unwrap() > 0);
     }
 }

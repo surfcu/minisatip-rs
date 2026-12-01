@@ -246,17 +246,17 @@ Each milestone lists exit criteria. Tick only when all criteria hold.
   adapter onto `ddpid 1` + `ddpid 20` + `process_cat` when the owner's last DDCI PMT
   leaves (recorded as a `DEV-xxx` row in `docs/deviations.md`; evaluate upstream PR
   alongside `#1565`)
-- [ ] Revisit the DDCI 128-byte FPGA/DMA read-granularity fix
-  (`catalinii/minisatip#1437`, `catalinii/minisatip#1447` — currently ported verbatim
-  in `Ddci::prepare_ts_write` / `Ddci::process_ts` at
-  `crates/ms-ca-drivers/src/ddci/mod.rs`, appending a `0x1FFF` null packet to every
-  `writev`): evaluate lower-overhead Rust data-plane designs such as a **Biased
-  Idle-Edge Writer Task** (decouple `CiWriter` from tuner threads / `DdciHub` and emit a
-  flushing null packet only on the active-to-idle edge when the per-CI queue drains) or
-  **Underflow Stuffing in an MTD Token-Bucket Shaper** (shape multi-tuner CI writes to
-  the CAM bitrate ceiling and stuff null packets only on shaper underflow / alignment
-  edges rather than after every tuner batch), recorded as a `DEV-xxx` row in
-  `docs/deviations.md` if adopted
+- [x] Revisit the DDCI 128-byte FPGA/DMA read-granularity fix
+  (`catalinii/minisatip#1437`, `catalinii/minisatip#1447` — `DEV-304`): adopted the
+  **Biased Idle-Edge Writer Task** (`CI_wr_<aid>` per DDCI device in `crates/minisatip/src/ddci.rs`):
+  decouples `CiWriter` from tuner threads and `DdciHub` (single lock per batch, 1 MiB bounded
+  queue evicting oldest whole batches), coalesces tiny bursts up to `32 × 188 = 6,016` B
+  (`47 × 128`, max `1.5 ms`) and caps chunks at `256 × 188 = 48,128` B (`376 × 128`), sends one
+  contiguous `write` (eliminating multi-slice kernel `sec_write` looping), appends one `0x1FFF`
+  null packet only on active-to-idle edges when the queue drains empty (zero intermediate nulls),
+  and retries `EAGAIN`/short writes via `poll(POLLOUT)` up to `200 ms` (so `ddbridge`'s real CI
+  bus clock self-paces bursts without requiring a separate manually-calibrated MTD token-bucket
+  shaper, which would still underrun below the FPGA bus clock or inflate null traffic above it)
 - [x] Upstream #1565 (`fix-1565-ddci-sdt17`): reserve DDCI PID 17 for generated SDT and
   ignore transponder PID 0/17 mappings (avoiding the `dd_ad[0] = 17` reverse-table
   overwrite and CI-side PID 0 teardown traps)
@@ -497,6 +497,11 @@ Unvalidated rows must be called out in release notes.
     only, with persistent per-slot exponential backoff (`30m → 1h → 2h → 4h` cap) decaying only
     after `2×cooldown` sustained post-ready clean windows; verified with single-slot isolation,
     backoff/decay, `cam_single_stuck`/unsubscribed-channel, and `--cam-recovery`-off unit tests.
+  - Replaced per-batch DDCI `0x1FFF` null stuffing (`#1437`/`#1447`) with a decoupled Biased
+    Idle-Edge per-CI writer thread (`CI_wr_<aid>`, `DEV-304`): single `DdciHub` lock per tuner
+    batch, 1 MiB bounded queue with oldest-batch eviction, `6,016` B / `1.5 ms` micro-coalescing
+    and `48,128` B (`256 × 188`) single-slice contiguous writes, idle-edge-only `0x1FFF` null
+    flushing, and `poll(POLLOUT)` short-write/`EAGAIN` retry (`200 ms` stall cap).
 - **Prior session (2026-11-23/24, pre-soak M10 batch):** merged to `main` (`2c7ccbd`) and deployed:
   - `V-01`–`V-14` Rust port fixes (mipsel `CA_RESET`/`CA_GET_SLOT_INFO` ioctls, SRT lock order,
     non-destructive PMT parse order, `-e`-disabled slot preservation, bounded `satipc` RTSP/TCP
@@ -658,8 +663,7 @@ Unvalidated rows must be called out in release notes.
     comparison (Rust soak metrics captured; C++ baseline pending).
   - Second CI (adapter 9) once a CAM is in; test the enigma2 CI routing once a CAM
     is in that box.
-  - M10 follow-ups: `#1527` `enigma-ddci` decision, DDCI idle-edge writer evaluation, and new
-    `CaSink` policies.
+  - M10 follow-ups: `#1527` `enigma-ddci` decision and new `CaSink` policies.
 - **Blockers:** no SAT>IP server (M8 exit).
 - **CI+ (2026-10-24):** content control runs behind the `ci-plus` feature: a slot
   keeps CI+ when `{cert_dir}/root.pem` exists and `-C` was not given, and CI+ keys

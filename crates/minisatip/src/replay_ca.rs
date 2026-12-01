@@ -193,8 +193,13 @@ impl ReplayDdciWriter {
 
 impl CiWriter for ReplayDdciWriter {
     fn writev(&mut self, iov: &[&[u8]]) -> isize {
-        let slices: Vec<io::IoSlice<'_>> = iov.iter().map(|s| io::IoSlice::new(s)).collect();
-        match self.stream.write_vectored(&slices) {
+        let res = if iov.len() == 1 {
+            self.stream.write(iov[0])
+        } else {
+            let slices: Vec<io::IoSlice<'_>> = iov.iter().map(|s| io::IoSlice::new(s)).collect();
+            self.stream.write_vectored(&slices)
+        };
+        match res {
             Ok(n) => n as isize,
             Err(error) => {
                 self.errno = ms_log::errno(&error);

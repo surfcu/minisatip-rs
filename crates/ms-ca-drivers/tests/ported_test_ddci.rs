@@ -1722,3 +1722,29 @@ fn test_add_psi_emits_live_utc_bcd_eit_on_pid_18() {
         &sec[16..21]
     );
 }
+
+#[test]
+fn prepare_ts_write_packs_contiguous_payload_without_per_batch_null_tail() {
+    let (mut x, mut ad) = ts_fixture();
+    let mut t = ProgramTable::new();
+    let ddci_pid = x.add_pid_mapping_table(1, 1000, 0, 0, false) as u16;
+    set_pid_ts(&mut ad.buf, 1000);
+    set_pid_ts(&mut ad.buf[2 * 188..], 1000);
+    let mut prepared = x.prepare_ts_write(&mut ad, 0, &mut t).expect("mapped");
+    assert_eq!(prepared.total_bytes(), 2 * 188);
+    assert!(
+        prepared
+            .as_bytes()
+            .as_chunks::<188>()
+            .0
+            .iter()
+            .all(|p| p[0] == 0x47 && pid_from_ts(p) == ddci_pid),
+        "prepared payload holds only remapped packets without a per-batch 0x1FFF tail"
+    );
+    let data = prepared.take_data();
+    assert_eq!(data.len(), 2 * 188);
+    assert!(prepared.is_empty());
+    x.finish_ts_write(0, &mut ad, prepared);
+    assert_eq!(pid_from_ts(&ad.buf), 0x1FFF);
+    assert_eq!(pid_from_ts(&ad.buf[2 * 188..]), 0x1FFF);
+}
