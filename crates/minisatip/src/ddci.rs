@@ -712,6 +712,7 @@ pub struct DdciState {
 
 struct DdciFlags {
     enabled_devices: AtomicUsize,
+    sync_version: AtomicUsize,
     ci_adapter: [AtomicBool; MAX_ADAPTERS],
     mapped_adapter: [AtomicBool; MAX_ADAPTERS],
 }
@@ -720,6 +721,7 @@ impl Default for DdciFlags {
     fn default() -> Self {
         Self {
             enabled_devices: AtomicUsize::new(0),
+            sync_version: AtomicUsize::new(1),
             ci_adapter: std::array::from_fn(|_| AtomicBool::new(false)),
             mapped_adapter: std::array::from_fn(|_| AtomicBool::new(false)),
         }
@@ -788,6 +790,9 @@ impl DdciHub {
     fn sync_flags(state: &mut DdciState, flags: &DdciFlags) {
         let enabled = state.ddci.devices.values().filter(|d| d.enabled).count();
         flags.enabled_devices.store(enabled, Ordering::Relaxed);
+        flags
+            .sync_version
+            .store(state.ddci.sync_version() as usize, Ordering::Release);
         for aid in 0..MAX_ADAPTERS {
             let is_ci = state.ddci.devices.contains_key(&aid);
             let mut is_mapped = false;
@@ -828,6 +833,10 @@ impl DdciHub {
 
     pub fn enabled_devices(&self) -> usize {
         self.flags.enabled_devices.load(Ordering::Relaxed)
+    }
+
+    pub fn sync_version(&self) -> usize {
+        self.flags.sync_version.load(Ordering::Acquire)
     }
 
     pub fn is_ci_adapter(&self, aid: u16) -> bool {

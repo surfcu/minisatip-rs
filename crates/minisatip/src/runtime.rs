@@ -598,9 +598,13 @@ impl Runtime {
         });
 
         // pmt_init_device: CAs registered at start-up may handle every adapter.
-        for aid in 0..MAX_ADAPTERS {
+        let fast_table_wake = ca.has_dvbapi();
+        for (aid, handle) in handles.iter().enumerate().take(MAX_ADAPTERS) {
             if scheduler.adapter(aid).is_some() {
                 ca.adapter_added(&mut scheduler, aid);
+            }
+            if fast_table_wake && let Some(handle) = handle.as_ref() {
+                handle.send(Command::SetFastTableWake(true));
             }
         }
         let mut session = SessionManager::with_scheduler(scheduler);
@@ -763,6 +767,9 @@ impl Runtime {
             Box::new(bridge),
         );
         self.ca.adapter_added(self.session.scheduler_mut(), aid);
+        if self.ca.has_dvbapi() {
+            handle.send(Command::SetFastTableWake(true));
+        }
         self.handles[aid] = Some(handle);
         self.thresholds[aid] = None;
         self.satip_adapters.push(SatipAdapter {

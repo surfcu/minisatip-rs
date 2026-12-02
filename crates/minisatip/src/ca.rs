@@ -128,7 +128,8 @@ pub struct CaRuntime {
     window_seq: BTreeMap<usize, u64>,
     sync_dirty: bool,
     synced_sched_version: u64,
-    synced_ddci_version: u64,
+    synced_ddci_version: usize,
+    requested_sched_version: u64,
     synced_handles_mask: u128,
     #[cfg(test)]
     sync_runs: u64,
@@ -218,6 +219,7 @@ impl CaRuntime {
             sync_dirty: true,
             synced_sched_version: 0,
             synced_ddci_version: 0,
+            requested_sched_version: u64::MAX,
             synced_handles_mask: 0,
             #[cfg(test)]
             sync_runs: 0,
@@ -415,9 +417,14 @@ impl CaRuntime {
     /// Sends changed adapter pid tables to the EN 50221 worker: a multiple-PMT
     /// CAPMT lists only these ES pids (`added_only`, ca.cpp:895).
     fn sync_requested_pids(&mut self, sched: &Scheduler) {
+        let ver = sched.sync_version();
         let Some(state) = self.dvbca.as_mut() else {
             return;
         };
+        if state.requested.is_some() && self.requested_sched_version == ver {
+            return;
+        }
+        self.requested_sched_version = ver;
         let pids: BTreeSet<(u16, u16)> = (0..MAX_ADAPTERS)
             .filter(|aid| sched.adapter(*aid).is_some())
             .flat_map(|aid| {
@@ -994,7 +1001,11 @@ impl CaRuntime {
         any_active || self.dvbapi_active_until.is_some()
     }
 
-    /// One control-loop pass: DVBAPI socket, timers, events and data-plane sync.
+    /// True when a DVBAPI client is configured (needs fast ECM wakeups).
+    pub fn has_dvbapi(&self) -> bool {
+        self.dvbapi.is_some()
+    }
+
     /// True when the control loop should keep a short tick (OSCam socket or pending CA sync).
     pub fn needs_fast_tick(&self) -> bool {
         self.dvbapi.is_some() || self.sync_dirty
@@ -1050,10 +1061,7 @@ impl CaRuntime {
             };
             self.handle_dvbapi_event(sched, event);
         }
-        let ddci_ver = self
-            .ddci
-            .as_ref()
-            .map_or(0, |link| link.hub.lock().ddci.sync_version());
+        let ddci_ver = self.ddci.as_ref().map_or(0, |link| link.hub.sync_version());
         let handles_mask = handles.iter().enumerate().fold(0u128, |mask, (i, h)| {
             if h.is_some() && i < 128 {
                 mask | (1u128 << i)

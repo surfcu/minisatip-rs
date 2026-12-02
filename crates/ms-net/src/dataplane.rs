@@ -44,8 +44,10 @@ const DIAG_FE_HAS_LOCK: i64 = 0x10;
 const SIGNAL_REPORT_MS: i64 = 1000;
 /// Command poll interval while the tuner has no data.
 const IDLE_POLL: Duration = Duration::from_millis(5);
-/// Upper bound on active DVB partial-read pacing (ms); stays below `udp_threshold`.
-const ACTIVE_PACE_MAX_MS: i64 = 12;
+/// Upper bound on active DVB partial-read pacing (ms); matches `udp_threshold` + 1 ms.
+const ACTIVE_PACE_MAX_MS: i64 = 26;
+/// Window after a tune or PID/filter change where `TablePackets` wakes `main` immediately.
+const FAST_TABLE_WAKE_MS: i64 = 3_000;
 /// Command wait for completely idle DVB adapters (no outputs, no `keep_reading`).
 const IDLE_ADAPTER_POLL: Duration = Duration::from_millis(1000);
 /// `poll(2)` cap for idle `keep_reading` adapters (e.g. empty CI slot); wakes on `WakeFd`.
@@ -507,6 +509,8 @@ pub enum Command {
     SetPsiPids(PidSet),
     /// Reads the tuner even without outputs (a DDCI adapter feeding its CAM FIFO).
     KeepReading(bool),
+    /// Always wake the control loop immediately on `Event::TablePackets` (e.g. DVBAPI ECMs).
+    SetFastTableWake(bool),
     /// Replies with an output's counters.
     Query {
         /// Target stream.
@@ -1133,6 +1137,8 @@ struct DataPlane {
     event_wake: Option<EventWake>,
     last_health_locked: Option<bool>,
     last_bw_sync_ms: i64,
+    fast_table_wake_until_ms: i64,
+    always_fast_table_wake: bool,
     keep_reading: bool,
     poll_backoff: bool,
     /// Whether a tune was applied; lock events start after it.
@@ -1198,6 +1204,8 @@ impl DataPlane {
             event_wake: None,
             last_health_locked: None,
             last_bw_sync_ms: -BW_SYNC_MS,
+            fast_table_wake_until_ms: FAST_TABLE_WAKE_MS,
+            always_fast_table_wake: false,
             keep_reading: false,
             poll_backoff: false,
             diag_tuned: false,
@@ -1350,13 +1358,21 @@ impl DataPlane {
 
     fn pace_duration(&self) -> Duration {
         let min_ms = IDLE_POLL.as_millis() as i64;
-        if self.keep_reading || self.threshold_ms <= min_ms {
+        if self.keep_reading
+            || self.wait_new_stream
+            || self.threshold_ms <= min_ms
+            || self.buf.len() >= self.buf.capacity_packets() * DVB_FRAME / 2
+        {
             return IDLE_POLL;
         }
         let now = self.mono_us() / 1000;
-        let rem =
-            (self.last_send_ms + self.threshold_ms + 1 - now).clamp(min_ms, ACTIVE_PACE_MAX_MS);
+        let deadline = self.threshold_ms.min(FORCE_SEND_MS);
+        let rem = (self.last_send_ms + deadline + 1 - now).clamp(min_ms, ACTIVE_PACE_MAX_MS);
         Duration::from_millis(rem as u64)
+    }
+
+    fn arm_fast_table_wake(&mut self) {
+        self.fast_table_wake_until_ms = self.mono_us() / 1000 + FAST_TABLE_WAKE_MS;
     }
 
     fn wait_after_read(&mut self, got_data: bool, pace_wait: &mut bool) {
@@ -1575,9 +1591,16 @@ impl DataPlane {
                 }
             }
             Command::SetThreshold(threshold) => self.threshold_ms = threshold,
-            Command::SetSectionPids(pids) => self.section_pids = pids,
-            Command::SetPsiPids(pids) => self.tuner.set_section_pids(&pids),
+            Command::SetSectionPids(pids) => {
+                self.section_pids = pids;
+                self.arm_fast_table_wake();
+            }
+            Command::SetPsiPids(pids) => {
+                self.tuner.set_section_pids(&pids);
+                self.arm_fast_table_wake();
+            }
             Command::KeepReading(on) => self.keep_reading = on,
+            Command::SetFastTableWake(on) => self.always_fast_table_wake = on,
             Command::Query { stream_id, reply } => {
                 let stats = self
                     .outputs
@@ -1637,6 +1660,7 @@ impl DataPlane {
     }
 
     fn update_tuner_pids(&mut self) {
+        self.arm_fast_table_wake();
         // The scheduler owns the adapter table (defaults included); outputs add
         // their own PIDs so a START between two scheduler updates keeps them.
         let mut pids = self.base_pids.clone();
@@ -1789,7 +1813,7 @@ impl DataPlane {
             ms_ago
         );
         self.last_send_ms = now_ms;
-        self.tap_sections();
+        self.tap_sections(now_ms);
         for stage in &mut self.stages {
             self.buf
                 .with_vec(|buf, capacity| stage.process_buf(buf, capacity));
@@ -1816,7 +1840,7 @@ impl DataPlane {
     }
 
     /// Copies packets on filtered PIDs for the control plane's section filters.
-    fn tap_sections(&mut self) {
+    fn tap_sections(&mut self, now_ms: i64) {
         if self.section_pids.is_empty() {
             return;
         }
@@ -1831,10 +1855,17 @@ impl DataPlane {
             && atomic_inc_below(&self.pending_table_batches, MAX_PENDING_TABLE_BATCHES)
         {
             let generation = *lock_counter(&self.tune_generation);
-            if !self.send_event(Event::TablePackets {
+            let event = Event::TablePackets {
                 generation,
                 packets: tapped,
-            }) {
+            };
+            // Steady-state PAT/PMT/SDT rides the control tick; zaps and DVBAPI wake immediately.
+            let sent = if self.always_fast_table_wake || now_ms <= self.fast_table_wake_until_ms {
+                self.send_event(event)
+            } else {
+                self.events.send(event).is_ok()
+            };
+            if !sent {
                 atomic_dec_sat(&self.pending_table_batches);
             }
         }
@@ -3303,6 +3334,9 @@ mod tests {
             pace >= IDLE_POLL && pace <= Duration::from_millis(ACTIVE_PACE_MAX_MS as u64),
             "active DVB pace should clamp to 5..={ACTIVE_PACE_MAX_MS} ms, got {pace:?}"
         );
+        plane.wait_new_stream = true;
+        assert_eq!(plane.pace_duration(), IDLE_POLL);
+        plane.wait_new_stream = false;
 
         plane.handle(Command::KeepReading(true));
         assert_eq!(plane.pace_duration(), IDLE_POLL);
@@ -3312,5 +3346,48 @@ mod tests {
         plane.full_reads = 0;
         plane.wait_after_read(true, &mut pace_wait);
         assert!(!pace_wait);
+    }
+
+    #[test]
+    fn table_packets_coalesce_wake_in_steady_state_but_wake_on_zap_and_dvbapi() {
+        let (_cmd_tx, cmd_rx) = mpsc::channel();
+        let (evt_tx, evt_rx) = mpsc::channel();
+        let wakes = Arc::new(AtomicUsize::new(0));
+        let mut plane = DataPlane::new(
+            Box::new(StandbyRecordingTuner {
+                reads: 0,
+                standby_calls: Arc::new(AtomicUsize::new(0)),
+            }),
+            DataPlaneConfig::default(),
+            cmd_rx,
+            evt_tx,
+            None,
+        );
+        let wake_counter = Arc::clone(&wakes);
+        plane.event_wake = Some(Arc::new(move || {
+            wake_counter.fetch_add(1, Ordering::SeqCst);
+        }));
+        let mut section_pids = PidSet::new();
+        section_pids.insert(0);
+        plane.handle(Command::SetSectionPids(section_pids));
+        let mut pat = [0u8; DVB_FRAME];
+        pat[0] = 0x47;
+        plane.buf.with_vec(|v, _| v.extend_from_slice(&pat));
+
+        // Inside the post-change fast window, TablePackets fires event_wake immediately.
+        plane.tap_sections(plane.fast_table_wake_until_ms);
+        assert_eq!(wakes.load(Ordering::SeqCst), 1);
+        assert!(matches!(evt_rx.try_recv(), Ok(Event::TablePackets { .. })));
+
+        // In steady state (> FAST_TABLE_WAKE_MS), TablePackets still queues without waking main.
+        plane.tap_sections(plane.fast_table_wake_until_ms + 1);
+        assert_eq!(wakes.load(Ordering::SeqCst), 1);
+        assert!(matches!(evt_rx.try_recv(), Ok(Event::TablePackets { .. })));
+
+        // DVBAPI mode always wakes immediately on TablePackets.
+        plane.handle(Command::SetFastTableWake(true));
+        plane.tap_sections(plane.fast_table_wake_until_ms + 10_000);
+        assert_eq!(wakes.load(Ordering::SeqCst), 2);
+        assert!(matches!(evt_rx.try_recv(), Ok(Event::TablePackets { .. })));
     }
 }
