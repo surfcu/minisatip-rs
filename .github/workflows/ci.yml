@@ -18,7 +18,7 @@ jobs:
     name: Format, clippy and tests
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
 
       - name: Install Rust
         uses: dtolnay/rust-toolchain@master
@@ -43,7 +43,7 @@ jobs:
     name: Tests with CI+ content control
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
 
       - name: Install OpenSSL
         run: |
@@ -79,7 +79,7 @@ jobs:
     name: Tests with diag-log
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
 
       - name: Install Rust
         uses: dtolnay/rust-toolchain@master
@@ -105,7 +105,7 @@ jobs:
     # libdvbcsa-dev has this name on Ubuntu 24.04 and 26.04.
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
 
       - name: Install libdvbcsa
         run: |
@@ -128,7 +128,7 @@ jobs:
     name: Differential harness (Rust vs Rust)
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
 
       - name: Install Rust
         uses: dtolnay/rust-toolchain@master
@@ -169,7 +169,7 @@ jobs:
             build_std: true
             experimental: true
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
 
       - name: Install Rust (stable targets)
         if: ${{ !matrix.build_std }}
@@ -227,7 +227,7 @@ jobs:
     name: Differential harness (C++ vs Rust)
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
 
       - name: Install build dependencies
         run: |
@@ -242,7 +242,7 @@ jobs:
         run: scripts/build-cpp-reference.sh target/upstream/minisatip
 
       - name: Upload binary
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@v7
         with:
           name: minisatip-cpp-reference
           path: target/upstream/minisatip/build-harness/minisatip
