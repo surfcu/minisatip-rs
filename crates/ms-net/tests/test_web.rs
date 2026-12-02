@@ -10,10 +10,11 @@ use ms_net::handler::{HandlerContext, handle_http};
 use ms_net::rtsp::{Protocol, Request};
 use ms_net::session::SessionManager;
 use ms_net::web::{
-    ADAPTER_DVB, AdapterState, ApiFeatures, CaDeviceState, CamMenuOp, StreamState, TunerCounts,
-    WebConfig, WebService, WebSnapshot, content_type,
+    ADAPTER_CI, ADAPTER_DVB, AdapterState, ApiFeatures, CaDeviceState, CamMenuOp, KeyState,
+    MmiState, PmtState, RuntimeState, StreamState, TunerCounts, WebConfig, WebService, WebSnapshot,
+    content_type,
 };
-use ms_tuner::DeliverySystem;
+use ms_tuner::{DeliverySystem, SignalStatus};
 
 const FILES: [&str; 24] = [
     "jquery.dataTables.min.js",
@@ -722,5 +723,261 @@ fn cam_menu_routes_check_method_sessions_and_choice() {
             .status,
         404,
         "off without --cam-menu"
+    );
+}
+
+#[test]
+fn mmi_json_endpoint_renders_slots_filters_and_escapes_strings() {
+    let service = WebService::new(config(PathBuf::from("html")));
+    let mut snapshot = WebSnapshot::new();
+    snapshot.ca = vec![None; 10];
+    snapshot.ca[2] = Some(CaDeviceState {
+        enabled: 1,
+        state: 1,
+        caids: vec![],
+        ci_name: "Plain CAM".to_owned(),
+        ..CaDeviceState::default()
+    });
+    snapshot.ca[8] = Some(CaDeviceState {
+        enabled: 1,
+        state: 2,
+        caids: vec![0x0b00, 0x0500],
+        ci_name: "Alpha \"CI\"\n\\test".to_owned(),
+        ai_session: true,
+        mmi_session: true,
+        menu_open: true,
+        mmi: Some(MmiState {
+            kind: "menu".to_owned(),
+            open: true,
+            solicited: true,
+            title: "Main\tMenu".to_owned(),
+            subtitle: "Line \"1\"".to_owned(),
+            bottom: "OK\x07".to_owned(),
+            choices: vec!["Card".to_owned(), "Info\\More".to_owned()],
+            blind: false,
+            answer_len: 0,
+            text_hash: "0123456789abcdef".to_owned(),
+            action: "request".to_owned(),
+            seq: 3,
+            updated_ms: 4200,
+        }),
+    });
+
+    let all = service.route(&get("/mmi.json"), &snapshot).expect("route");
+    assert_eq!(all.status, 200);
+    assert!(
+        all.headers
+            .contains(&"Content-Type: application/json; charset=utf-8".to_owned())
+    );
+    assert!(all.headers.contains(&"Cache-Control: no-cache".to_owned()));
+    let body = std::str::from_utf8(&all.body).expect("utf8");
+    assert_eq!(
+        body,
+        concat!(
+            "{\"ca\":[",
+            "{\"id\":2,\"enabled\":true,\"state\":1,\"state_name\":\"active\",",
+            "\"ci_name\":\"Plain CAM\",\"caids\":[],\"ai_session\":false,",
+            "\"mmi_session\":false,\"menu_open\":false,\"mmi\":null},",
+            "{\"id\":8,\"enabled\":true,\"state\":2,\"state_name\":\"initialized\",",
+            "\"ci_name\":\"Alpha \\\"CI\\\"\\n\\\\test\",\"caids\":[\"0b00\",\"0500\"],",
+            "\"ai_session\":true,\"mmi_session\":true,\"menu_open\":true,",
+            "\"mmi\":{\"kind\":\"menu\",\"open\":true,\"solicited\":true,",
+            "\"title\":\"Main\\tMenu\",\"subtitle\":\"Line \\\"1\\\"\",",
+            "\"bottom\":\"OK\\u0007\",\"choices\":[\"Card\",\"Info\\\\More\"],",
+            "\"blind\":false,\"answer_len\":0,\"text_hash\":\"0123456789abcdef\",",
+            "\"action\":\"request\",\"seq\":3,\"updated_ms\":4200}}",
+            "]}\n"
+        )
+    );
+
+    let one = service
+        .route(&get("/mmi.json?ca=8"), &snapshot)
+        .expect("route");
+    assert_eq!(one.status, 200);
+    let one_body = std::str::from_utf8(&one.body).expect("utf8");
+    assert!(one_body.contains("\"id\":8"));
+    assert!(!one_body.contains("\"id\":2"));
+
+    let missing = service
+        .route(&get("/mmi.json?ca=9"), &snapshot)
+        .expect("route");
+    assert_eq!(missing.status, 404);
+
+    let bad = service
+        .route(&get("/mmi.json?ca=oops"), &snapshot)
+        .expect("route");
+    assert_eq!(bad.status, 400);
+
+    let post_res = service.route(&post("/mmi.json"), &snapshot).expect("route");
+    assert_eq!(post_res.status, 405);
+    assert!(post_res.headers.contains(&"Allow: GET, HEAD".to_owned()));
+
+    let head_res = service.route(&head("/mmi.json"), &snapshot).expect("route");
+    assert_eq!(head_res.status, 200);
+    assert!(!head_res.body_on_head);
+}
+
+#[test]
+fn prometheus_metrics_endpoint_renders_valid_exposition() {
+    let service = WebService::new(config(PathBuf::from("html")));
+    let start = UNIX_EPOCH + std::time::Duration::from_secs(1_000);
+    let now = UNIX_EPOCH + std::time::Duration::from_secs(1_125);
+    let mut snapshot = WebSnapshot::new();
+    snapshot.runtime = RuntimeState {
+        start_time: Some(start),
+        ..RuntimeState::default()
+    };
+    snapshot.bandwidth = BandwidthSnapshot {
+        bw: 20,
+        dmx: 30,
+        tbw: 4,
+        reads: 100,
+        writes: 80,
+        fwrites: 2,
+        ns_read: 450,
+        tt: 12,
+        buffered: 2048,
+        dropped: 64,
+    };
+    snapshot.adapters = vec![
+        AdapterState {
+            present: true,
+            enabled: true,
+            kind: ADAPTER_DVB,
+            freq: 11_720_000,
+            strength: 220,
+            snr: 180,
+            db: 145,
+            ber: 3,
+            sid_count: 2,
+            pids: vec![0, 100, 200],
+            ccerr: 5,
+            decerr: 1,
+            pmts: vec![
+                PmtState {
+                    running: true,
+                    name: "Ch1".to_owned(),
+                    pid: 100,
+                },
+                PmtState {
+                    running: false,
+                    name: String::new(),
+                    pid: 101,
+                },
+            ],
+            ..AdapterState::default()
+        },
+        AdapterState {
+            present: true,
+            enabled: false,
+            kind: ADAPTER_CI,
+            db: SignalStatus::DB_UNKNOWN,
+            ..AdapterState::default()
+        },
+    ];
+    snapshot.streams = vec![StreamState {
+        enabled: true,
+        play: true,
+        adapter: 0,
+        protocol: "RTP/UDP".to_owned(),
+        pids: vec![100, 200],
+        buffered: 4096,
+        overflow: 12,
+        ..StreamState::default()
+    }];
+    snapshot.ca = vec![None; 9];
+    snapshot.ca[8] = Some(CaDeviceState {
+        enabled: 1,
+        state: 2,
+        caids: vec![0x0b00, 0x0500],
+        ci_name: "CAM \"A\"\n\\1".to_owned(),
+        mmi: Some(MmiState {
+            open: true,
+            ..MmiState::default()
+        }),
+        ..CaDeviceState::default()
+    });
+    snapshot.keys = vec![Some(KeyState {
+        enabled: 1,
+        hops: 2,
+        ecmtime: 185,
+        adapter: 0,
+        protocol: "dvbapi".to_owned(),
+        ..KeyState::default()
+    })];
+
+    let text = service.metrics_at(&snapshot, now);
+    assert!(text.contains("minisatip_build_info{version=\"1.2.3\",name=\"minisatip\"} 1\n"));
+    assert!(text.contains("minisatip_uptime_seconds 125\n"));
+    assert!(text.contains("minisatip_adapters_present 2\n"));
+    assert!(text.contains("minisatip_adapters_enabled 1\n"));
+    assert!(text.contains("minisatip_streams_active 1\n"));
+    assert!(text.contains("minisatip_streams_playing 1\n"));
+    assert!(text.contains("minisatip_ca_devices 1\n"));
+    assert!(text.contains("minisatip_keys_active 1\n"));
+    assert!(text.contains("minisatip_bandwidth_tx_bytes_per_second 20480\n"));
+    assert!(text.contains("minisatip_bandwidth_rx_bytes_per_second 30720\n"));
+    assert!(text.contains("minisatip_bandwidth_tx_bytes_total 4098304\n"));
+    assert!(text.contains("minisatip_adapter_signal_db{adapter=\"0\",type=\"dvb\"} 14.5\n"));
+    assert!(
+        !text.contains("minisatip_adapter_signal_db{adapter=\"1\""),
+        "DB_UNKNOWN sentinel is omitted"
+    );
+    assert!(text.contains("minisatip_adapter_pmts_running{adapter=\"0\",type=\"dvb\"} 1\n"));
+    assert!(text.contains("minisatip_adapter_cc_errors_total{adapter=\"0\",type=\"dvb\"} 5\n"));
+    assert!(
+        text.contains("minisatip_adapter_decrypt_errors_total{adapter=\"0\",type=\"dvb\"} 1\n")
+    );
+    assert!(
+        text.contains(
+            "minisatip_stream_playing{stream=\"0\",adapter=\"0\",protocol=\"RTP/UDP\"} 1\n"
+        )
+    );
+    assert!(text.contains("minisatip_ca_state{ca=\"8\",name=\"CAM \\\"A\\\"\\n\\\\1\"} 2\n"));
+    assert!(text.contains("minisatip_ca_mmi_open{ca=\"8\",name=\"CAM \\\"A\\\"\\n\\\\1\"} 1\n"));
+    assert!(
+        text.contains(
+            "minisatip_key_ecm_time_ms{key=\"0\",adapter=\"0\",protocol=\"dvbapi\"} 185\n"
+        )
+    );
+
+    // Every # TYPE header appears at most once per scrape (valid Prometheus 0.0.4).
+    let mut seen_types = std::collections::BTreeSet::new();
+    for line in text.lines() {
+        if let Some(rest) = line.strip_prefix("# TYPE ") {
+            let name = rest.split_whitespace().next().expect("metric name");
+            assert!(
+                seen_types.insert(name.to_owned()),
+                "duplicate # TYPE {name}"
+            );
+        }
+    }
+
+    let route = service.route(&get("/metrics"), &snapshot).expect("route");
+    assert_eq!(route.status, 200);
+    assert!(
+        route
+            .headers
+            .contains(&"Content-Type: text/plain; version=0.0.4; charset=utf-8".to_owned())
+    );
+    assert!(
+        route
+            .headers
+            .contains(&"Cache-Control: no-cache".to_owned())
+    );
+    assert!(!route.body_on_head);
+    assert_eq!(
+        service
+            .route(&post("/metrics"), &snapshot)
+            .expect("route")
+            .status,
+        405
+    );
+    assert_eq!(
+        service
+            .route(&head("/metrics"), &snapshot)
+            .expect("route")
+            .status,
+        200
     );
 }

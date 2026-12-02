@@ -81,6 +81,16 @@ All M10 extensions below are disabled by default so the binary preserves C++
     `adapter0/demuxN` + `dvrN` devices with `/dev/ci{0,1}` over a ~2 MB 188-aligned
     loopback push ring, `tsmux` PVR routing, `ciN_tsclk=high`, and `video0`
     playpump unpause for multi-transponder CI on 4K Broadcom Enigma2 receivers.
+- **Configuration file & observability endpoints (`DEV-309`–`DEV-311`):**
+  - `--config <file>` (repeatable) loads long-option `key = value` settings from a
+    config file (supports `#`/`;` comments, optional `[section]` headers, single/double
+    quotes, and boolean flags); explicit CLI flags always override config file values.
+  - `GET /mmi.json` (optional `?ca=<id>`) exposes structured JSON CAM slot and MMI
+    menu/list/enquiry state (`kind`, `open`, `title`, `subtitle`, `bottom`, `choices`,
+    `text_hash`, `action`, `seq`, `updated_ms`; PIN digits are never exposed).
+  - `GET /metrics` exposes zero-dependency Prometheus `0.0.4` text metrics for build
+    info, uptime, bandwidth, adapters (signal/dB/BER/PIDs/CC/decrypt errors),
+    streams, CA slots, and active DVBAPI keys.
 
 ### Known limitations
 
@@ -111,7 +121,7 @@ Cargo workspace (Rust 2024) with these members:
 | `ms-net` | RTSP, HTTP, RTP, SSDP, the adapter data plane and the web/status pages |
 | `ms-srt` | SRT bindings |
 | `ms-log` | logging compatible with the C++ `-l`/`-v` modules |
-| `ms-config` | CLI compatibility and options |
+| `ms-config` | CLI compatibility, `--config` file loader and options |
 | `ms-harness` | differential test runner |
 | `ms-fakecam` | EN50221/DDCI CAM simulator |
 | `minisatip` | binary: wiring, CA runtime, signals |

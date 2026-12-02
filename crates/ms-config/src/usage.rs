@@ -366,6 +366,7 @@ const CAM_RECOVERY_USAGE: &str = "\
 * --ca-balance slots|bw|pack: multi-CAM DDCI selection policy (slots = fewest channels [default], bw = lowest live CI bitrate, pack = same-adapter affinity then most-loaded non-full CAM)
 * --ci-plus auto|off|slots: runtime CI+ policy (auto = C++ default when root.pem exists, off = force plain CI on every slot, slots = allowlist like 8 or 8-9; -C always forces plain CI)
 * --ci-plus-certs dir: directory for CI+ root.pem, customer.pem and device.pem (default /etc/ssl/certs)
+* --config file: load options from a config file (key = value lines; CLI options override file values)
 
 ";
 

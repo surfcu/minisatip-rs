@@ -1,9 +1,12 @@
 //! CLI compatibility parser, config file and variables/status API.
 
+mod config_file;
 mod getopt;
 mod options;
 mod parse;
 mod usage;
+
+pub use config_file::{load_file as load_config_file, parse_str as parse_config_str};
 
 pub use getopt::OptError;
 pub use ms_log::{ALL_LOG_MODULES, LOG_LEVELS};

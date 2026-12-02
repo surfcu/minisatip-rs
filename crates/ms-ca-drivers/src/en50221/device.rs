@@ -171,6 +171,43 @@ pub enum MmiPage {
     List,
 }
 
+/// Kind of CAM MMI page last received from a slot.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum MmiKind {
+    Menu,
+    List,
+    Enquiry,
+}
+
+impl MmiKind {
+    /// Wire label used by `/mmi.json`.
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Menu => "menu",
+            Self::List => "list",
+            Self::Enquiry => "enquiry",
+        }
+    }
+}
+
+/// Structured snapshot of the current or most recent CAM MMI page.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct MmiSnapshot {
+    pub kind: MmiKind,
+    pub open: bool,
+    pub solicited: bool,
+    pub title: String,
+    pub subtitle: String,
+    pub bottom: String,
+    pub choices: Vec<String>,
+    pub blind: bool,
+    pub answer_len: u8,
+    pub text_hash: u64,
+    pub action: String,
+    pub seq: u64,
+    pub updated_ms: i64,
+}
+
 /// A menu request or a held unsolicited page ends after this long without activity.
 pub const MENU_IDLE_MS: i64 = 120_000;
 
@@ -323,6 +360,9 @@ pub struct CaDevice {
     /// Since when an unsolicited page is held open (ms; -1 none).
     pub(super) mmi_hold_ms: i64,
     pub(super) mmi_page: Option<MmiPage>,
+    /// Latest MMI page received from the CAM (served by `/mmi.json`).
+    pub(super) mmi_snapshot: Option<MmiSnapshot>,
+    pub(super) mmi_seq: u64,
     /// `--cam-menu-snapshot` paths: `(page text_hash, choice)` steps.
     pub snapshot_paths: Vec<Vec<(u64, u8)>>,
     pub(super) snapshot: Option<super::snapshot::Snapshot>,
@@ -434,6 +474,8 @@ impl CaDevice {
             menu_request_ms: -1,
             mmi_hold_ms: -1,
             mmi_page: None,
+            mmi_snapshot: None,
+            mmi_seq: 0,
             cam_recovery_timeout_ms: 0,
             cam_recovery_since: -1,
             cam_recovery_stuck_since: -1,
@@ -650,6 +692,7 @@ impl CaDevice {
         self.last_key_ms = -1;
         self.last_rx_ms = -1;
         self.end_menu();
+        self.mmi_snapshot = None;
         self.snapshot = None;
         self.cam_recovery_since = -1;
         self.cam_recovery_stuck_since = -1;
@@ -1273,6 +1316,18 @@ impl CaDevice {
         self.menu_request_ms >= 0
     }
 
+    /// Current or most recent MMI page received from this CAM.
+    pub fn mmi_snapshot(&self) -> Option<&MmiSnapshot> {
+        self.mmi_snapshot.as_ref()
+    }
+
+    pub(super) fn record_mmi(&mut self, mut snapshot: MmiSnapshot) {
+        self.mmi_seq = self.mmi_seq.saturating_add(1);
+        snapshot.seq = self.mmi_seq;
+        snapshot.updated_ms = self.now();
+        self.mmi_snapshot = Some(snapshot);
+    }
+
     /// `--cam-menu`: sends `enter_menu` and opens a request. No C++ equivalent.
     pub fn enter_menu(&mut self) -> Result<(), MenuError> {
         self.snapshot_cancel();
@@ -1286,6 +1341,9 @@ impl CaDevice {
         self.menu_request_ms = self.now();
         self.mmi_hold_ms = -1;
         self.mmi_page = None;
+        if let Some(snap) = self.mmi_snapshot.as_mut() {
+            snap.open = false;
+        }
         Ok(())
     }
 
@@ -1308,6 +1366,10 @@ impl CaDevice {
         self.write_apdu(idx, TAG_MENU_ANSWER, &[choice]);
         self.menu_request_ms = self.now();
         self.mmi_page = None;
+        if let Some(snap) = self.mmi_snapshot.as_mut() {
+            snap.open = false;
+            snap.action = format!("choice:{choice}");
+        }
         Ok(())
     }
 
@@ -1328,6 +1390,9 @@ impl CaDevice {
         self.menu_request_ms = -1;
         self.mmi_hold_ms = -1;
         self.mmi_page = None;
+        if let Some(snap) = self.mmi_snapshot.as_mut() {
+            snap.open = false;
+        }
     }
 
     /// An idle request or held page gets choice 0 (when a page waits) and a close.

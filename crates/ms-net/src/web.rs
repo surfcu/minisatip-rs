@@ -25,6 +25,10 @@ pub const DESC_XML_PATH: &str = "/desc.xml";
 pub const STATE_JSON_PATH: &str = "/state.json";
 /// Bandwidth counters endpoint.
 pub const BANDWIDTH_JSON_PATH: &str = "/bandwidth.json";
+/// Structured CAM MMI status endpoint.
+pub const MMI_JSON_PATH: &str = "/mmi.json";
+/// Prometheus text exposition metrics endpoint.
+pub const METRICS_PATH: &str = "/metrics";
 /// Flight-recorder dump endpoint (registered only with diagnostics).
 pub const DEBUG_LOG_PATH: &str = "/debug/log";
 /// `GET /debug/log` default line count.
@@ -408,6 +412,37 @@ pub struct StreamState {
     pub buffered: i32,
 }
 
+/// Structured snapshot of a CAM MMI page, exposed by `GET /mmi.json`.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct MmiState {
+    /// Page kind: `menu`, `list`, or `enquiry`.
+    pub kind: String,
+    /// Whether the page is open and waiting for an answer/close.
+    pub open: bool,
+    /// Whether the page arrived inside a `--cam-menu` request.
+    pub solicited: bool,
+    /// Menu/list title or enquiry prompt.
+    pub title: String,
+    /// Menu/list subtitle.
+    pub subtitle: String,
+    /// Menu/list bottom line.
+    pub bottom: String,
+    /// Menu/list choice labels.
+    pub choices: Vec<String>,
+    /// Blind-input flag for enquiries.
+    pub blind: bool,
+    /// Expected enquiry answer length.
+    pub answer_len: u8,
+    /// Hex FNV-1a hash of the page text.
+    pub text_hash: String,
+    /// Host action taken on this page.
+    pub action: String,
+    /// Per-slot monotonic page sequence number.
+    pub seq: u64,
+    /// Monotonic timestamp (ms) when the page arrived.
+    pub updated_ms: i64,
+}
+
 /// One CA device (`ca_devices[i]`, ca.h:195-218).
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct CaDeviceState {
@@ -425,6 +460,8 @@ pub struct CaDeviceState {
     pub mmi_session: bool,
     /// A `--cam-menu` request is open.
     pub menu_open: bool,
+    /// Current or last received MMI page for `/mmi.json`.
+    pub mmi: Option<MmiState>,
 }
 
 /// One `--cam-menu` command for a CA device.
@@ -687,6 +724,8 @@ impl WebService {
             DESC_XML_PATH => self.desc_route(state),
             STATE_JSON_PATH => json_route(self.state_json_bytes(state)),
             BANDWIDTH_JSON_PATH => json_route(self.bandwidth_json(state).into_bytes()),
+            MMI_JSON_PATH => self.mmi_json_route(request, state),
+            METRICS_PATH => self.metrics_route(request, state),
             DEBUG_LOG_PATH => self.debug_log_route(&request.uri),
             _ if self.cam_menu.is_some() && path.starts_with(CAM_MENU_PREFIX) => {
                 self.cam_menu_route(request, path, state)
@@ -902,6 +941,69 @@ impl WebService {
         )
     }
 
+    /// `/mmi.json` for all known CA slots, or one slot when `ca_filter` is set.
+    pub fn mmi_json(&self, state: &WebSnapshot, ca_filter: Option<usize>) -> Option<String> {
+        let mut entries: Vec<(usize, &CaDeviceState)> = Vec::new();
+        if let Some(ca_id) = ca_filter {
+            let dev = state.ca.get(ca_id).and_then(Option::as_ref)?;
+            entries.push((ca_id, dev));
+        } else {
+            for (ca_id, slot) in state.ca.iter().enumerate() {
+                if let Some(dev) = slot.as_ref() {
+                    entries.push((ca_id, dev));
+                }
+            }
+        }
+        let mut out = String::from("{\"ca\":[");
+        for (i, (ca_id, dev)) in entries.into_iter().enumerate() {
+            if i > 0 {
+                out.push(',');
+            }
+            write_ca_mmi_json(&mut out, ca_id, dev);
+        }
+        out.push_str("]}\n");
+        Some(out)
+    }
+
+    fn mmi_json_route(&self, request: &Request, state: &WebSnapshot) -> HttpRoute {
+        if !(request.is_method("GET") || request.is_method("HEAD")) {
+            return method_not_allowed_get_head();
+        }
+        let ca_filter = match query_value(&request.uri, "ca") {
+            Some(raw) => match raw.parse::<usize>() {
+                Ok(id) => Some(id),
+                Err(_) => return mmi_json_response(400, "{\"error\":\"invalid ca parameter\"}\n"),
+            },
+            None => None,
+        };
+        match self.mmi_json(state, ca_filter) {
+            Some(body) => mmi_json_response(200, &body),
+            None => mmi_json_response(404, "{\"error\":\"no such CA\"}\n"),
+        }
+    }
+
+    /// Renders `/metrics` at `now` in Prometheus 0.0.4 text format.
+    pub fn metrics_at(&self, state: &WebSnapshot, now: SystemTime) -> String {
+        crate::metrics::render(&self.config, state, now)
+    }
+
+    /// Renders `/metrics` at the current wall clock time.
+    pub fn metrics(&self, state: &WebSnapshot) -> String {
+        self.metrics_at(state, SystemTime::now())
+    }
+
+    fn metrics_route(&self, request: &Request, state: &WebSnapshot) -> HttpRoute {
+        if !(request.is_method("GET") || request.is_method("HEAD")) {
+            return method_not_allowed_get_head();
+        }
+        let body = self.metrics(state);
+        HttpRoute::new(200, body.into_bytes()).with_headers(vec![
+            "Cache-Control: no-cache".to_owned(),
+            format!("Content-Type: {}", crate::metrics::PROMETHEUS_CONTENT_TYPE),
+            "Connection: close".to_owned(),
+        ])
+    }
+
     fn desc_route(&self, state: &WebSnapshot) -> HttpRoute {
         // minisatip.cpp:1462,1601: the description is formatted into
         // `char buf[2000]` with snprintf, so it is truncated to 1999 bytes.
@@ -1034,6 +1136,119 @@ fn json_route(body: Vec<u8>) -> HttpRoute {
             "Access-Control-Allow-Origin: *".to_owned(),
         ])
         .head_body()
+}
+
+fn mmi_json_response(status: u16, body: &str) -> HttpRoute {
+    HttpRoute::new(status, body.as_bytes().to_vec()).with_headers(vec![
+        "Cache-Control: no-cache".to_owned(),
+        "Content-Type: application/json; charset=utf-8".to_owned(),
+        "Connection: close".to_owned(),
+        "Access-Control-Allow-Origin: *".to_owned(),
+    ])
+}
+
+fn method_not_allowed_get_head() -> HttpRoute {
+    text_route(405, "GET or HEAD only\n").with_headers(vec![
+        "Allow: GET, HEAD".to_owned(),
+        "Content-Type: text/plain; charset=utf-8".to_owned(),
+        "Connection: close".to_owned(),
+    ])
+}
+
+fn ca_state_name(state: i32) -> &'static str {
+    match state {
+        0 => "inactive",
+        1 => "active",
+        2 => "initialized",
+        _ => "unknown",
+    }
+}
+
+fn write_ca_mmi_json(out: &mut String, id: usize, dev: &CaDeviceState) {
+    use std::fmt::Write as _;
+    let _ = write!(
+        out,
+        "{{\"id\":{id},\"enabled\":{},\"state\":{},\"state_name\":\"{}\",\"ci_name\":",
+        dev.enabled != 0,
+        dev.state,
+        ca_state_name(dev.state)
+    );
+    push_json_str(out, &dev.ci_name);
+    out.push_str(",\"caids\":[");
+    for (i, caid) in dev.caids.iter().enumerate() {
+        if i > 0 {
+            out.push(',');
+        }
+        let _ = write!(out, "\"{caid:04x}\"");
+    }
+    let _ = write!(
+        out,
+        "],\"ai_session\":{},\"mmi_session\":{},\"menu_open\":{},\"mmi\":",
+        dev.ai_session, dev.mmi_session, dev.menu_open
+    );
+    match dev.mmi.as_ref() {
+        Some(mmi) => write_mmi_page_json(out, mmi),
+        None => out.push_str("null"),
+    }
+    out.push('}');
+}
+
+fn write_mmi_page_json(out: &mut String, mmi: &MmiState) {
+    use std::fmt::Write as _;
+    out.push_str("{\"kind\":");
+    push_json_str(out, &mmi.kind);
+    let _ = write!(
+        out,
+        ",\"open\":{},\"solicited\":{},\"title\":",
+        mmi.open, mmi.solicited
+    );
+    push_json_str(out, &mmi.title);
+    out.push_str(",\"subtitle\":");
+    push_json_str(out, &mmi.subtitle);
+    out.push_str(",\"bottom\":");
+    push_json_str(out, &mmi.bottom);
+    out.push_str(",\"choices\":[");
+    for (i, choice) in mmi.choices.iter().enumerate() {
+        if i > 0 {
+            out.push(',');
+        }
+        push_json_str(out, choice);
+    }
+    let _ = write!(
+        out,
+        "],\"blind\":{},\"answer_len\":{},\"text_hash\":",
+        mmi.blind, mmi.answer_len
+    );
+    push_json_str(out, &mmi.text_hash);
+    out.push_str(",\"action\":");
+    push_json_str(out, &mmi.action);
+    let _ = write!(
+        out,
+        ",\"seq\":{},\"updated_ms\":{}}}",
+        mmi.seq, mmi.updated_ms
+    );
+}
+
+/// Appends `value` as an RFC 8259 quoted JSON string.
+fn push_json_str(out: &mut String, value: &str) {
+    use std::fmt::Write as _;
+    out.push('"');
+    for ch in value.chars() {
+        match ch {
+            '"' => out.push_str("\\\""),
+            '\\' => out.push_str("\\\\"),
+            '\u{08}' => out.push_str("\\b"),
+            '\u{0C}' => out.push_str("\\f"),
+            '\n' => out.push_str("\\n"),
+            '\r' => out.push_str("\\r"),
+            '\t' => out.push_str("\\t"),
+            c if (c as u32) < 0x20 => {
+                let _ = write!(out, "\\u{:04x}", c as u32);
+            }
+            c => out.push(c),
+        }
+    }
+    out.push('"');
 }
 
 trait HeadBody {

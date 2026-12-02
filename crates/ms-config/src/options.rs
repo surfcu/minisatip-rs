@@ -570,6 +570,8 @@ pub struct Options {
     pub ca_rejoin_debounce: i32,
     /// `--ca-balance`: multi-CAM DDCI selection strategy (`slots`, `bw`, or `pack`).
     pub ca_balance: CaBalance,
+    /// Config files loaded via `--config`, in order.
+    pub config_files: Vec<String>,
     /// `-h`/`--help` was requested; parsing stopped there.
     pub help: bool,
     /// `--version` was requested; parsing stopped there.
@@ -714,6 +716,7 @@ impl Default for Options {
             ca_lazy_leave: 0,
             ca_rejoin_debounce: 0,
             ca_balance: CaBalance::Slots,
+            config_files: Vec::new(),
             help: false,
             version: false,
             unicable: Vec::new(),

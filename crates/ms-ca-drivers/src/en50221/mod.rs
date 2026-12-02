@@ -28,7 +28,7 @@ pub use clock::{Clock, ManualClock, SystemClock};
 pub use device::{
     ApduDir, ApduRecord, CAM_RESET_BASE_COOLDOWN_MS, CAM_RESET_MAX_COOLDOWN_MS,
     CAM_STUCK_MAX_CC_DELTA, CaDevice, CaMode, CaPmtSink, CaState, HostEvent, LinkMode,
-    MAX_ENIGMA_CI_SLOTS, ReadOutcome, ServiceWindow, Session, TransponderKey,
+    MAX_ENIGMA_CI_SLOTS, MmiKind, MmiSnapshot, ReadOutcome, ServiceWindow, Session, TransponderKey,
 };
 pub use link::{AdapterInfo, AdapterKind, CaLink, CaOpener, ResetResult, SlotInfo};
 pub use registry::{CaRegistry, InitResult, authdata_filename};

@@ -6,7 +6,7 @@ use super::ciplus::cc::CcAction;
 use super::consts::*;
 #[cfg(feature = "ci-plus")]
 use super::device::CcKeyBytes;
-use super::device::{CaDevice, CaState, HostEvent, MmiPage, UnsolicitedMmi};
+use super::device::{CaDevice, CaState, HostEvent, MmiKind, MmiPage, MmiSnapshot, UnsolicitedMmi};
 use super::resources::App;
 
 /// `#define DEFAULT_LOG LOG_DVBCA` (ca.cpp:52).
@@ -413,6 +413,7 @@ impl CaDevice {
                     answer_len
                 );
                 let hash = text_hash([text.as_str()]);
+                let prompt = text.clone();
                 self.push_event(HostEvent::MmiEnquiry {
                     text,
                     blind,
@@ -423,6 +424,21 @@ impl CaDevice {
                     // A status snapshot never sends the PIN: cancel and end the path.
                     self.write_apdu(idx, TAG_ANSWER, &[MMI_ANSW_ID_CANCEL]);
                     self.snapshot_end_path(true);
+                    self.record_mmi(MmiSnapshot {
+                        kind: MmiKind::Enquiry,
+                        open: false,
+                        solicited,
+                        title: prompt,
+                        subtitle: String::new(),
+                        bottom: String::new(),
+                        choices: Vec::new(),
+                        blind,
+                        answer_len,
+                        text_hash: hash,
+                        action: "snapshot".to_owned(),
+                        seq: 0,
+                        updated_ms: 0,
+                    });
                     self.report_menu("enquiry", 0, 1, hash, "snapshot", solicited);
                     return;
                 }
@@ -447,6 +463,21 @@ impl CaDevice {
                     self.write_apdu(idx, TAG_CLOSE_MMI, &[MMI_CLOSE_MMI_CMD_ID_IMMEDIATE]);
                     self.end_menu();
                 }
+                self.record_mmi(MmiSnapshot {
+                    kind: MmiKind::Enquiry,
+                    open: false,
+                    solicited,
+                    title: prompt,
+                    subtitle: String::new(),
+                    bottom: String::new(),
+                    choices: Vec::new(),
+                    blind,
+                    answer_len,
+                    text_hash: hash,
+                    action: answer.to_owned(),
+                    seq: 0,
+                    updated_ms: 0,
+                });
                 // A prompt the configured PIN answers is not a stuck CAM.
                 if !solicited && !pin_matches {
                     self.note_cam_recovery_mmi();
@@ -465,13 +496,21 @@ impl CaDevice {
                 }
                 let lines = mmi_menu_lines(self.id, data);
                 let items = lines.len().saturating_sub(3);
-                let (kind, page) = if tag == TAG_LIST_LAST {
-                    ("list", MmiPage::List)
+                let (kind, mmi_kind, page) = if tag == TAG_LIST_LAST {
+                    ("list", MmiKind::List, MmiPage::List)
                 } else {
-                    ("menu", MmiPage::Menu { items })
+                    ("menu", MmiKind::Menu, MmiPage::Menu { items })
                 };
                 let hash = text_hash(lines.iter().map(String::as_str));
                 let count = lines.len();
+                let title = lines.first().cloned().unwrap_or_default();
+                let subtitle = lines.get(1).cloned().unwrap_or_default();
+                let bottom = lines.get(2).cloned().unwrap_or_default();
+                let choices = if lines.len() > 3 {
+                    lines[3..].to_vec()
+                } else {
+                    Vec::new()
+                };
                 self.push_event(HostEvent::MmiMenu { lines, solicited });
                 let answer = if solicited && self.snapshot_walking() {
                     let menu_items = (tag == TAG_MENU_LAST).then_some(items);
@@ -508,6 +547,21 @@ impl CaDevice {
                         }
                     }
                 };
+                self.record_mmi(MmiSnapshot {
+                    kind: mmi_kind,
+                    open: self.mmi_page.is_some(),
+                    solicited,
+                    title,
+                    subtitle,
+                    bottom,
+                    choices,
+                    blind: false,
+                    answer_len: 0,
+                    text_hash: hash,
+                    action: answer.to_owned(),
+                    seq: 0,
+                    updated_ms: 0,
+                });
                 self.report_menu(kind, items, count, hash, answer, solicited);
             }
             TAG_CLOSE_MMI => {

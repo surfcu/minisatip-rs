@@ -22,7 +22,7 @@ use crate::ddci::{DdciCapture, DdciHub, DdciSink, DdciStage};
 use crate::dvbca::{DeviceView, Dvbca, DvbcaSettings, DvbcaSink, Notice, PendingOffers};
 use ms_ca_drivers::ddci::{CamBalancePolicy, CamInfo, DDCI_SID};
 use ms_net::dataplane::{AdapterHandle, Command};
-use ms_net::web::{CaDeviceState, KeyChannel, KeyState};
+use ms_net::web::{CaDeviceState, KeyChannel, KeyState, MmiState};
 use ms_sched::ca_policy::{CaPolicyConfig, PolicySink};
 use ms_sched::pmt::{
     CaSink, FILTER_ADD_REMOVE, FILTER_CRC, FILTER_EMM, FILTER_REVERSE, FilterTarget, PmtState,
@@ -958,6 +958,21 @@ impl CaRuntime {
                     ai_session: view.ai_session,
                     mmi_session: view.mmi_session,
                     menu_open: view.menu_open,
+                    mmi: view.mmi.as_ref().map(|mmi| MmiState {
+                        kind: mmi.kind.as_str().to_owned(),
+                        open: mmi.open,
+                        solicited: mmi.solicited,
+                        title: mmi.title.clone(),
+                        subtitle: mmi.subtitle.clone(),
+                        bottom: mmi.bottom.clone(),
+                        choices: mmi.choices.clone(),
+                        blind: mmi.blind,
+                        answer_len: mmi.answer_len,
+                        text_hash: format!("{:016x}", mmi.text_hash),
+                        action: mmi.action.clone(),
+                        seq: mmi.seq,
+                        updated_ms: mmi.updated_ms,
+                    }),
                 });
             }
         }
@@ -2596,6 +2611,46 @@ mod wiring_tests {
         assert!(keys.is_empty(), "no DVBAPI client");
         ca.adapter_removed(8);
         assert!(ca.web_state(&sched()).0[8].is_none());
+    }
+
+    #[test]
+    fn web_state_maps_mmi_snapshot_for_mmi_json() {
+        let mut ca = CaRuntime::new(&Options::default());
+        ca.ca_views.insert(
+            8,
+            DeviceView {
+                enabled: true,
+                state: 2,
+                mmi_session: true,
+                menu_open: true,
+                mmi: Some(ms_ca_drivers::en50221::MmiSnapshot {
+                    kind: ms_ca_drivers::en50221::MmiKind::Menu,
+                    open: true,
+                    solicited: true,
+                    title: "Main".to_owned(),
+                    subtitle: "Sub".to_owned(),
+                    bottom: "OK".to_owned(),
+                    choices: vec!["Status".to_owned()],
+                    blind: false,
+                    answer_len: 0,
+                    text_hash: 0x00ab_cdef_0123_4567,
+                    action: "request".to_owned(),
+                    seq: 2,
+                    updated_ms: 900,
+                }),
+                ..DeviceView::default()
+            },
+        );
+        let (slots, _) = ca.web_state(&sched());
+        let mmi = slots[8]
+            .as_ref()
+            .and_then(|c| c.mmi.as_ref())
+            .expect("mapped mmi");
+        assert_eq!(mmi.kind, "menu");
+        assert!(mmi.open && mmi.solicited);
+        assert_eq!(mmi.text_hash, "00abcdef01234567");
+        assert_eq!(mmi.choices, ["Status"]);
+        assert_eq!(mmi.seq, 2);
     }
 
     // dvbapi_sym and get_channel_for_key: a named PMT, an unnamed one and a disabled key.

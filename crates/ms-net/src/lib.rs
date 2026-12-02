@@ -9,6 +9,7 @@ pub mod dataplane;
 pub mod describe;
 pub mod fifo;
 pub mod handler;
+pub mod metrics;
 pub mod output;
 pub mod response;
 pub mod rtcp;

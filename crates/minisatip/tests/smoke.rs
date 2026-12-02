@@ -1326,3 +1326,115 @@ fn replay_fixture_has_expected_pids() -> io::Result<()> {
     assert!(pids.contains(&0) && pids.contains(&100));
     Ok(())
 }
+
+#[test]
+fn config_file_mmi_json_and_prometheus_metrics_work_end_to_end() -> io::Result<()> {
+    let capture = generate_ts()?;
+    let _start_guard = START_LOCK
+        .lock()
+        .unwrap_or_else(|poison| poison.into_inner());
+    let dir = unique_dir();
+    fs::create_dir_all(&dir)?;
+    let (rtsp_port, http_port) = free_tcp_ports()?;
+    let start_rtp = free_rtp_block()?;
+    let conf_path = dir.join("minisatip.conf");
+    fs::write(
+        &conf_path,
+        format!(
+            "# smoke test config\n\
+             [minisatip]\n\
+             foreground = true\n\
+             disable-ssdp = true\n\
+             bind = 127.0.0.1\n\
+             http-port = {http_port}\n\
+             rtsp-port = {rtsp_port}\n\
+             udp = {start_rtp}\n\
+             cache-dir = \"{}\"\n\
+             enable-adapters = 0\n\
+             name-app = \"From Config\"\n",
+            dir.to_str().expect("utf8 dir")
+        ),
+    )?;
+    let mut child = Command::new(env!("CARGO_BIN_EXE_minisatip"))
+        .args([
+            "--config",
+            conf_path.to_str().expect("utf8 conf"),
+            "--name-app",
+            "CLI Override",
+        ])
+        .env("MINISATIP_REPLAY", &capture.0)
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .spawn()?;
+    let deadline = Instant::now() + TIMEOUT;
+    loop {
+        if let Some(status) = child.try_wait()? {
+            let _ = fs::remove_dir_all(&dir);
+            return Err(io::Error::other(format!(
+                "minisatip exited early: {status}"
+            )));
+        }
+        if TcpStream::connect_timeout(
+            &format!("127.0.0.1:{http_port}").parse().expect("addr"),
+            Duration::from_millis(100),
+        )
+        .is_ok()
+        {
+            break;
+        }
+        if Instant::now() >= deadline {
+            terminate(&mut child);
+            let _ = fs::remove_dir_all(&dir);
+            return Err(io::Error::new(
+                io::ErrorKind::TimedOut,
+                "minisatip did not listen with --config",
+            ));
+        }
+        thread::sleep(Duration::from_millis(25));
+    }
+    let _server = Server {
+        child,
+        rtsp_port,
+        http_port,
+        start_rtp,
+        dir,
+    };
+
+    // CLI `--name-app` overrides `name-app` in the config file.
+    let (status, _, body) = http_get(http_port, "/desc.xml")?;
+    assert_eq!(status, 200, "GET /desc.xml");
+    let xml = String::from_utf8_lossy(&body);
+    assert!(
+        xml.contains("<friendlyName>CLI Override</friendlyName>"),
+        "expected CLI override in desc.xml: {xml}"
+    );
+
+    // `/mmi.json` returns structured JSON even without hardware CA slots.
+    let (status, headers, body) = http_get(http_port, "/mmi.json")?;
+    assert_eq!(status, 200, "GET /mmi.json");
+    assert!(headers.contains("application/json"), "{headers}");
+    assert_eq!(String::from_utf8_lossy(&body), "{\"ca\":[]}\n");
+
+    // `/metrics` returns Prometheus 0.0.4 text exposition.
+    let (status, headers, body) = http_get(http_port, "/metrics")?;
+    assert_eq!(status, 200, "GET /metrics");
+    assert!(
+        headers.contains("text/plain; version=0.0.4; charset=utf-8"),
+        "{headers}"
+    );
+    let metrics = String::from_utf8_lossy(&body);
+    assert!(
+        metrics.contains("minisatip_build_info{") && metrics.contains("name=\"CLI Override\"} 1\n"),
+        "metrics: {metrics}"
+    );
+    assert!(
+        metrics.contains("minisatip_adapters_present 1\n"),
+        "metrics: {metrics}"
+    );
+    assert!(
+        metrics.contains("minisatip_uptime_seconds "),
+        "metrics: {metrics}"
+    );
+    Ok(())
+}

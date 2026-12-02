@@ -7,13 +7,14 @@ use crate::options::*;
 use ms_log::{ALL_LOG_MODULES, LOG_LEVELS};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum ArgKind {
+pub(crate) enum ArgKind {
     None,
     Required,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum OptId {
+pub(crate) enum OptId {
+    Config,
     RemoteRtp,
     DisableDvb,
     DisableSsdp,
@@ -95,14 +96,20 @@ enum OptId {
     SdtCharset,
 }
 
-struct OptSpec {
-    long: &'static str,
+pub(crate) struct OptSpec {
+    pub(crate) long: &'static str,
     short: Option<char>,
-    kind: ArgKind,
-    id: OptId,
+    pub(crate) kind: ArgKind,
+    pub(crate) id: OptId,
 }
 
 const OPTIONS: &[OptSpec] = &[
+    OptSpec {
+        long: "config",
+        short: None,
+        kind: ArgKind::Required,
+        id: OptId::Config,
+    },
     OptSpec {
         long: "adapters",
         short: Some('a'),
@@ -614,6 +621,173 @@ fn compiled_options() -> impl Iterator<Item = &'static OptSpec> {
     })
 }
 
+/// Exact long-option lookup among options enabled in this build (used by `--config`).
+pub(crate) fn find_compiled_option(long: &str) -> Option<&'static OptSpec> {
+    compiled_options().find(|spec| spec.long == long)
+}
+
+/// True when `long` exists in `OPTIONS` (even if disabled by build features).
+pub(crate) fn option_exists_any_build(long: &str) -> bool {
+    OPTIONS.iter().any(|spec| spec.long == long)
+}
+
+fn lookup_long_spec<'a>(text: &'a str, dash: &str) -> LongMatch<'a> {
+    let (name, inline) = split_name(text);
+    if let Some(spec) = compiled_options().find(|spec| spec.long == name) {
+        return LongMatch::Found(spec, inline);
+    }
+    let candidates: Vec<&'static OptSpec> = compiled_options()
+        .filter(|spec| spec.long.starts_with(name))
+        .collect();
+    match candidates.len() {
+        0 => LongMatch::Unknown,
+        1 => LongMatch::Found(candidates[0], inline),
+        _ => {
+            let mut warning = format!("option '{dash}{text}' is ambiguous; possibilities:");
+            for candidate in candidates {
+                warning.push_str(&format!(" '{dash}{}'", candidate.long));
+            }
+            LongMatch::Ambiguous(warning)
+        }
+    }
+}
+
+fn lookup_short_spec(c: char) -> Option<&'static OptSpec> {
+    compiled_options().find(|spec| spec.short == Some(c))
+}
+
+/// Expands `--config <file>` arguments before remaining CLI flags so CLI wins.
+fn expand_config_args(args: &[String]) -> Result<(Vec<String>, Vec<String>), OptError> {
+    let mut config_tokens = Vec::new();
+    let mut cli_tokens = Vec::new();
+    let mut config_files = Vec::new();
+    let mut i = 0;
+    while i < args.len() {
+        let token = &args[i];
+        if token == "--" {
+            cli_tokens.extend_from_slice(&args[i..]);
+            break;
+        }
+        if token == "-" || !token.starts_with('-') {
+            cli_tokens.push(token.clone());
+            i += 1;
+            continue;
+        }
+        if let Some(body) = token.strip_prefix("--") {
+            match lookup_long_spec(body, "--") {
+                LongMatch::Found(spec, inline) if spec.id == OptId::Config => {
+                    let (path, step) = config_arg_path(args, i, inline)?;
+                    config_tokens.extend(crate::config_file::load_file(path)?);
+                    config_files.push(path.to_owned());
+                    i += step;
+                }
+                LongMatch::Found(spec, _) if matches!(spec.id, OptId::Help | OptId::Version) => {
+                    cli_tokens.extend_from_slice(&args[i..]);
+                    break;
+                }
+                LongMatch::Found(spec, inline) => {
+                    cli_tokens.push(token.clone());
+                    if spec.kind == ArgKind::Required && inline.is_none() && i + 1 < args.len() {
+                        cli_tokens.push(args[i + 1].clone());
+                        i += 2;
+                    } else {
+                        i += 1;
+                    }
+                }
+                LongMatch::Ambiguous(_) | LongMatch::Unknown => {
+                    cli_tokens.push(token.clone());
+                    i += 1;
+                }
+            }
+            continue;
+        }
+        let rest = &token[1..];
+        let first = rest.chars().next().unwrap_or('\0');
+        let long_only = rest.len() > 1 || lookup_short_spec(first).is_none();
+        if long_only {
+            match lookup_long_spec(rest, "-") {
+                LongMatch::Found(spec, inline) if spec.id == OptId::Config => {
+                    let (path, step) = config_arg_path(args, i, inline)?;
+                    config_tokens.extend(crate::config_file::load_file(path)?);
+                    config_files.push(path.to_owned());
+                    i += step;
+                    continue;
+                }
+                LongMatch::Found(spec, _) if matches!(spec.id, OptId::Help | OptId::Version) => {
+                    cli_tokens.extend_from_slice(&args[i..]);
+                    break;
+                }
+                LongMatch::Found(spec, inline) => {
+                    cli_tokens.push(token.clone());
+                    if spec.kind == ArgKind::Required && inline.is_none() && i + 1 < args.len() {
+                        cli_tokens.push(args[i + 1].clone());
+                        i += 2;
+                    } else {
+                        i += 1;
+                    }
+                    continue;
+                }
+                LongMatch::Unknown if lookup_short_spec(first).is_some() => {}
+                LongMatch::Ambiguous(_) | LongMatch::Unknown => {
+                    cli_tokens.push(token.clone());
+                    i += 1;
+                    continue;
+                }
+            }
+        }
+        // Short option cluster: copy token and any separate argument it consumes.
+        cli_tokens.push(token.clone());
+        let mut stop = false;
+        let mut step = 1;
+        for (offset, c) in rest.char_indices() {
+            let Some(spec) = lookup_short_spec(c) else {
+                continue;
+            };
+            if matches!(spec.id, OptId::Help | OptId::Version) {
+                cli_tokens.extend_from_slice(&args[i + 1..]);
+                stop = true;
+                break;
+            }
+            if spec.kind == ArgKind::Required {
+                let after = &rest[offset + c.len_utf8()..];
+                if after.is_empty() && i + 1 < args.len() {
+                    cli_tokens.push(args[i + 1].clone());
+                    step = 2;
+                }
+                break;
+            }
+        }
+        if stop {
+            break;
+        }
+        i += step;
+    }
+    config_tokens.extend(cli_tokens);
+    Ok((config_tokens, config_files))
+}
+
+fn config_arg_path<'a>(
+    args: &'a [String],
+    index: usize,
+    inline: Option<&'a str>,
+) -> Result<(&'a str, usize), OptError> {
+    let (path, step) = match inline {
+        Some(value) => (value, 1),
+        None => match args.get(index + 1) {
+            Some(value) => (value.as_str(), 2),
+            None => ("", 1),
+        },
+    };
+    if path.is_empty() {
+        return Err(OptError::InvalidValue {
+            option: "--config".into(),
+            message: "option '--config' requires a file path".into(),
+            show_usage: false,
+        });
+    }
+    Ok((path, step))
+}
+
 /// Result of [`parse_args`]: the parsed options, the getopt diagnostics that
 /// glibc would print to stderr, and a fatal error when the C++ binary exits.
 #[derive(Debug, Clone, PartialEq)]
@@ -674,8 +848,20 @@ pub fn parse_args_on(args: &[String], host: Host) -> ParseOutcome {
         opts.use_demux_device = 3;
         opts.emulate_pids_all = true;
     }
+    opts.log = 1;
+    let (expanded, config_files) = match expand_config_args(args) {
+        Ok(pair) => pair,
+        Err(error) => {
+            return ParseOutcome {
+                options: opts,
+                warnings: Vec::new(),
+                error: Some(error),
+            };
+        }
+    };
+    opts.config_files = config_files;
     let mut parser = Parser {
-        args,
+        args: &expanded,
         opts,
         warnings: Vec::new(),
         is_log: false,
@@ -683,7 +869,6 @@ pub fn parse_args_on(args: &[String], host: Host) -> ParseOutcome {
         allocated: [false; MAX_ADAPTERS],
         slave_master: [-1; MAX_ADAPTERS],
     };
-    parser.opts.log = 1;
     let error = match parser.run() {
         // The C++ binary exits inside the getopt loop for -h/-v, before the
         // post-loop bind resolution.
@@ -770,28 +955,11 @@ impl Parser<'_> {
     /// Resolves a long option name the way glibc does. `dash` is the prefix as
     /// written (`-` or `--`), used by diagnostic messages.
     fn lookup_long<'a>(&self, text: &'a str, dash: &str) -> LongMatch<'a> {
-        let (name, inline) = split_name(text);
-        if let Some(spec) = compiled_options().find(|spec| spec.long == name) {
-            return LongMatch::Found(spec, inline);
-        }
-        let candidates: Vec<&'static OptSpec> = compiled_options()
-            .filter(|spec| spec.long.starts_with(name))
-            .collect();
-        match candidates.len() {
-            0 => LongMatch::Unknown,
-            1 => LongMatch::Found(candidates[0], inline),
-            _ => {
-                let mut warning = format!("option '{dash}{text}' is ambiguous; possibilities:");
-                for candidate in candidates {
-                    warning.push_str(&format!(" '{dash}{}'", candidate.long));
-                }
-                LongMatch::Ambiguous(warning)
-            }
-        }
+        lookup_long_spec(text, dash)
     }
 
     fn lookup_short(&self, c: char) -> Option<&'static OptSpec> {
-        compiled_options().find(|spec| spec.short == Some(c))
+        lookup_short_spec(c)
     }
 
     fn apply_spec(
@@ -864,6 +1032,7 @@ impl Parser<'_> {
     fn apply(&mut self, id: OptId, value: Option<&str>) -> Result<(), OptError> {
         let value = value.unwrap_or("");
         match id {
+            OptId::Config => {}
             OptId::Foreground => self.opts.daemon = 0,
             OptId::RemoteRtp => self.opts.rrtp = Some(value.into()),
             OptId::DisableDvb => self.opts.disable_dvb = true,

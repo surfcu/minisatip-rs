@@ -109,6 +109,9 @@ fn main() {
         ms_log::log!("{line}");
     }
     ms_log::log!("Command line: {}", opts.command_line);
+    for path in &opts.config_files {
+        ms_log::log!("Loaded config file: {path}");
+    }
     for (index, module) in ms_log::LOG_LEVELS.iter().enumerate() {
         let mask = 1u32 << index;
         ms_log::logl!(mask, " LOG  of the module enabled: {module}");

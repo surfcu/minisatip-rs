@@ -2,7 +2,9 @@
 
 use super::clock::{Clock, ManualClock};
 use super::consts::*;
-use super::device::{CaDevice, CaState, HostEvent, MENU_IDLE_MS, MenuError, UnsolicitedMmi};
+use super::device::{
+    CaDevice, CaState, HostEvent, MENU_IDLE_MS, MenuError, MmiKind, UnsolicitedMmi,
+};
 use super::link::{
     AdapterInfo, CA_CI_LINK, CA_CI_MODULE_PRESENT, CA_CI_MODULE_READY, CaLink, CaOpener, SlotInfo,
 };
@@ -2039,4 +2041,87 @@ fn zero_length_enquiry_with_empty_pin_does_not_auto_answer() {
             (TAG_ANSWER, vec![MMI_ANSW_ID_CANCEL])
         ]
     );
+}
+
+#[test]
+fn mmi_snapshot_tracks_solicited_unsolicited_enquiry_and_teardown() {
+    let (clock, cam, mut dev) = setup(CamConfig::default(), true);
+    drain_events(&mut dev);
+    assert!(dev.mmi_snapshot().is_none());
+
+    // Unsolicited menu with default Answer1 closes immediately but keeps last page.
+    clock.advance(500);
+    show(
+        &mut dev,
+        &cam,
+        TAG_MENU_LAST,
+        &["Notice", "Sub", "Press OK", "Dismiss"],
+    );
+    let snap = dev.mmi_snapshot().expect("unsolicited snapshot");
+    assert_eq!(snap.kind, MmiKind::Menu);
+    assert!(!snap.open);
+    assert!(!snap.solicited);
+    assert_eq!(snap.title, "Notice");
+    assert_eq!(snap.subtitle, "Sub");
+    assert_eq!(snap.bottom, "Press OK");
+    assert_eq!(snap.choices, ["Dismiss"]);
+    assert_eq!(snap.action, "1");
+    assert_eq!(snap.seq, 1);
+    assert_eq!(snap.updated_ms, 500);
+
+    // Solicited menu stays open until answered or closed.
+    dev.enter_menu().expect("enter menu");
+    clock.advance(250);
+    show(
+        &mut dev,
+        &cam,
+        TAG_MENU_LAST,
+        &["Main", "CAM", "Select", "Card", "Settings"],
+    );
+    let snap = dev.mmi_snapshot().expect("solicited snapshot");
+    assert_eq!(snap.kind, MmiKind::Menu);
+    assert!(snap.open);
+    assert!(snap.solicited);
+    assert_eq!(snap.choices, ["Card", "Settings"]);
+    assert_eq!(snap.action, "request");
+    assert_eq!(snap.seq, 2);
+
+    dev.menu_answer(2).expect("choice 2");
+    let snap = dev.mmi_snapshot().expect("answered snapshot");
+    assert!(!snap.open);
+    assert_eq!(snap.action, "choice:2");
+
+    // List page keeps open=true until close_mmi marks it closed.
+    clock.advance(100);
+    show(&mut dev, &cam, TAG_LIST_LAST, &["Card", "", "Back", "OK"]);
+    let snap = dev.mmi_snapshot().expect("list snapshot");
+    assert_eq!(snap.kind, MmiKind::List);
+    assert!(snap.open);
+    assert_eq!(snap.seq, 3);
+    dev.close_mmi().expect("close mmi");
+    assert!(!dev.mmi_snapshot().expect("closed snapshot").open);
+
+    // PIN enquiry records prompt & flags without ever exposing PIN digits.
+    dev.set_pin(b"4321");
+    deliver(
+        &mut dev,
+        &cam,
+        EN50221_APP_MMI_RESOURCEID,
+        TAG_ENQUIRY,
+        &[
+            0x01, 4, b'E', b'n', b't', b'e', b'r', b' ', b'P', b'I', b'N',
+        ],
+    );
+    let snap = dev.mmi_snapshot().expect("enquiry snapshot");
+    assert_eq!(snap.kind, MmiKind::Enquiry);
+    assert!(!snap.open);
+    assert!(snap.blind);
+    assert_eq!(snap.answer_len, 4);
+    assert_eq!(snap.title, "Enter PIN");
+    assert_eq!(snap.action, "pin");
+    assert_eq!(snap.seq, 4);
+
+    // Teardown clears volatile MMI snapshot so removed CAM pages don't linger.
+    dev.teardown();
+    assert!(dev.mmi_snapshot().is_none());
 }

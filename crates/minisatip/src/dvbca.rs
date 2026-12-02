@@ -298,7 +298,7 @@ pub enum Notice {
     MmiTrigger { id: usize, kind: &'static str },
 }
 
-/// `ca_devices[i]` fields read by `ca_sym` (ca.cpp:4234-4242).
+/// `ca_devices[i]` fields read by `ca_sym` (ca.cpp:4234-4242) plus MMI snapshot.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct DeviceView {
     pub enabled: bool,
@@ -310,6 +310,8 @@ pub struct DeviceView {
     pub ai_session: bool,
     pub mmi_session: bool,
     pub menu_open: bool,
+    /// Current or last CAM MMI page for `/mmi.json`.
+    pub mmi: Option<ms_ca_drivers::en50221::MmiSnapshot>,
 }
 
 /// Wakes `CA_poll` when a control-plane [`Request`] arrives while blocked in `poll(2)`.
@@ -1367,6 +1369,7 @@ impl Worker {
             && prev.menu_open == menu_open
             && prev.caids.as_slice() == dev.caids()
             && std::str::from_utf8(dev.ci_name_bytes()).is_ok_and(|s| s == prev.ci_name)
+            && prev.mmi.as_ref() == dev.mmi_snapshot()
         {
             return;
         }
@@ -1378,6 +1381,7 @@ impl Worker {
             ai_session,
             mmi_session,
             menu_open,
+            mmi: dev.mmi_snapshot().cloned(),
         };
         if self.views.get(&id) != Some(&view) {
             self.views.insert(id, view.clone());
