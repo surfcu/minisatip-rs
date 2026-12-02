@@ -660,17 +660,18 @@ fn interleaved_teardown_is_answered() -> io::Result<()> {
     assert_eq!(status, 200, "SETUP");
     let session = header_value(&headers, "Session").expect("Session header");
     let session = session.split(';').next().unwrap_or("").trim().to_owned();
-    let (status, _, _) = request(
-        &mut rtsp,
-        &format!("PLAY {base} RTSP/1.0\r\nCSeq: 2\r\nSession: {session}\r\n\r\n"),
+    rtsp.write_all(
+        format!("PLAY {base} RTSP/1.0\r\nCSeq: 2\r\nSession: {session}\r\n\r\n").as_bytes(),
     )?;
+    rtsp.flush()?;
+    // Keep any `$` frame bytes read past the PLAY reply so parsing stays on a boundary.
+    let (status, _, _, mut raw) = read_response_and_rest(&mut rtsp)?;
     assert_eq!(status, 200, "PLAY");
 
     rtsp.write_all(
         format!("TEARDOWN {base} RTSP/1.0\r\nCSeq: 3\r\nSession: {session}\r\n\r\n").as_bytes(),
     )?;
     rtsp.flush()?;
-    let mut raw = Vec::new();
     let mut chunk = [0u8; 4096];
     let deadline = Instant::now() + TIMEOUT;
     loop {
