@@ -1,8 +1,7 @@
 //! Composable M10 `CaSink` policies: lazy leave with hysteresis and rejoin debounce (DEV-305).
 
 use std::collections::BTreeMap;
-use std::sync::Arc;
-use std::sync::atomic::{AtomicI64, Ordering};
+use std::sync::{Arc, Mutex, PoisonError};
 use std::time::Instant;
 
 use ms_ca::{CaService, TablesResult};
@@ -33,27 +32,28 @@ impl PolicyClock for InstantClock {
     }
 }
 
-/// Deterministic clock for unit tests.
+/// Deterministic clock for unit tests (`Mutex` because 32-bit MIPS lacks `AtomicI64`).
 #[derive(Clone, Default)]
-pub struct ManualPolicyClock(Arc<AtomicI64>);
+pub struct ManualPolicyClock(Arc<Mutex<i64>>);
 
 impl ManualPolicyClock {
     pub fn new(start_ms: i64) -> Self {
-        Self(Arc::new(AtomicI64::new(start_ms)))
+        Self(Arc::new(Mutex::new(start_ms)))
     }
 
     pub fn advance(&self, delta_ms: i64) {
-        self.0.fetch_add(delta_ms, Ordering::Relaxed);
+        let mut now = self.0.lock().unwrap_or_else(PoisonError::into_inner);
+        *now = now.saturating_add(delta_ms);
     }
 
     pub fn set(&self, ms: i64) {
-        self.0.store(ms, Ordering::Relaxed);
+        *self.0.lock().unwrap_or_else(PoisonError::into_inner) = ms;
     }
 }
 
 impl PolicyClock for ManualPolicyClock {
     fn now_ms(&self) -> i64 {
-        self.0.load(Ordering::Relaxed)
+        *self.0.lock().unwrap_or_else(PoisonError::into_inner)
     }
 }
 

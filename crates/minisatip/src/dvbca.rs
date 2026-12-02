@@ -4538,6 +4538,44 @@ mod tests {
         assert_eq!(dev0.state, CaState::Initialized);
         assert_eq!(rig.reset_count("/dev/dvb/adapter0/ca0"), 1);
     }
+
+    // Ported from #1527 test_dvbca_ci_adapter_no_routing & test_loopback_capmt_sends_at_once:
+    // loopback CI drives its own stack without moving tsmux, and live PMTs cannot steal it.
+    #[test]
+    fn enigma_ddci_ci_adapter_skips_tsmux_routing_and_live_pmt_cannot_steal_it() {
+        let (mut worker, writes, _rx) = enigma_worker();
+        ready_ci(&mut worker, 10, 0x0B00);
+        {
+            let dev = worker.registry.device(10);
+            dev.ca_mode = CaMode::EnigmaDdci;
+            dev.ci_slot = 0;
+        }
+        worker
+            .adapters
+            .insert(10, AdapterInfo::enigma_loopback(10, 0, 12, Some(0)));
+        worker.adapters.insert(0, AdapterInfo::dvb(0, 0, 0));
+
+        // Live DVB tuner PMT must not steal the EnigmaDdci loopback stack.
+        let mut live = program_from_service(&service(0x0B00));
+        live.adapter = 0;
+        live.id = 1;
+        assert_eq!(worker.add_pmt(live, false), TablesResult::NoRetry);
+        assert!(
+            writes.lock().unwrap().is_empty(),
+            "live PMT must not route tsmux onto a loopback CI"
+        );
+
+        // Shadow PMT on loopback adapter 10 hits its own stack with zero tsmux writes.
+        let mut shadow = program_from_service(&service(0x0B00));
+        shadow.adapter = 10;
+        shadow.id = 2;
+        // ready_ci has no CA session so CAPMT returns Retry, proving it reached device 10 directly.
+        assert_eq!(worker.add_pmt(shadow, false), TablesResult::Retry);
+        assert!(
+            writes.lock().unwrap().is_empty(),
+            "loopback CI adapter must never move tsmux inputs"
+        );
+    }
 }
 
 #[cfg(test)]
@@ -5104,44 +5142,6 @@ mod ciplus_worker_tests {
                     if pmts == &[(program.id, program.generation)]
             )),
             "closing the CA session must release offered PMTs: {released:?}"
-        );
-    }
-
-    // Ported from #1527 test_dvbca_ci_adapter_no_routing & test_loopback_capmt_sends_at_once:
-    // loopback CI drives its own stack without moving tsmux, and live PMTs cannot steal it.
-    #[test]
-    fn enigma_ddci_ci_adapter_skips_tsmux_routing_and_live_pmt_cannot_steal_it() {
-        let (mut worker, writes, _rx) = enigma_worker();
-        ready_ci(&mut worker, 10, 0x0B00);
-        {
-            let dev = worker.registry.device(10);
-            dev.ca_mode = CaMode::EnigmaDdci;
-            dev.ci_slot = 0;
-        }
-        worker
-            .adapters
-            .insert(10, AdapterInfo::enigma_loopback(10, 0, 12, Some(0)));
-        worker.adapters.insert(0, AdapterInfo::dvb(0, 0, 0));
-
-        // Live DVB tuner PMT must not steal the EnigmaDdci loopback stack.
-        let mut live = program_from_service(&service());
-        live.adapter = 0;
-        live.id = 1;
-        assert_eq!(worker.add_pmt(live, false), TablesResult::NoRetry);
-        assert!(
-            writes.lock().unwrap().is_empty(),
-            "live PMT must not route tsmux onto a loopback CI"
-        );
-
-        // Shadow PMT on loopback adapter 10 hits its own stack with zero tsmux writes.
-        let mut shadow = program_from_service(&service());
-        shadow.adapter = 10;
-        shadow.id = 2;
-        // ready_ci has no CA session so CAPMT returns Retry, proving it reached device 10 directly.
-        assert_eq!(worker.add_pmt(shadow, false), TablesResult::Retry);
-        assert!(
-            writes.lock().unwrap().is_empty(),
-            "loopback CI adapter must never move tsmux inputs"
         );
     }
 }

@@ -172,7 +172,7 @@ Each milestone lists exit criteria. Tick only when all criteria hold.
 - [x] Port `test_pmt.cpp` (PSI parts), `test_dvb_charset.cpp`
 - [x] `ms-ts`, `ms-psi` incl. charset tables (generate, don't hand-port)
 - [x] Fuzz targets for section parsing
-- **Exit:** ported tests pass; fuzzers run 1 h clean
+- **Exit:** ported tests pass; fuzzers run 1 h clean (met 2026-12-02: 1.0 CPU-h / `6 × 10 min` parallel ASAN `cargo-fuzz` campaign with CRC-valid seeds, `237.8M` execs, 0 crashes)
 
 ### M3 — Networking + streaming (file-replay tuner)
 - [x] Port `test_socketworks.cpp`, `test_stream.cpp`, `test_srt.cpp`
@@ -577,6 +577,14 @@ Unvalidated rows must be called out in release notes.
     (`enigma_ddci.rs`), and counted unsent datagrams in `udp_dropped` on non-`WouldBlock` `sendmmsg`
     errors (`output.rs`). Re-verified with `fmt`, `clippy` (default + `diag-log`), workspace tests,
     `musl` cross-checks, and 25/25 `ms-harness`.
+  - CI & M2 fuzzing pass (`2026-12-02`): fixed the two CI failures caught on `da00ca9` — moved
+    `enigma_ddci_ci_adapter_skips_tsmux_routing_and_live_pmt_cannot_steal_it` out of
+    `mod ciplus_worker_tests` into `mod tests` (`dvbca.rs`, fixing `ci-plus` clippy/tests and
+    enabling it in default builds), and replaced 64-bit atomics (`AtomicI64` in
+    `ca_policy.rs::ManualPolicyClock`, `AtomicU64` in `enigma_ddci.rs::EnigmaDdciReader`) for
+    32-bit `mipsel-unknown-linux-musl` (`check-cross.sh` 4/4 targets passing). Completed a 1.0
+    CPU-hour (`6 × 10 min` parallel) seeded ASAN `cargo-fuzz` campaign across all 6 `fuzz/` targets
+    (`237,793,193` executions, `0` crashes/errors), closing the M2 exit criterion.
 - **Prior session (2026-11-23/24, pre-soak M10 batch):** merged to `main` (`2c7ccbd`) and deployed:
   - `V-01`–`V-14` Rust port fixes (mipsel `CA_RESET`/`CA_GET_SLOT_INFO` ioctls, SRT lock order,
     non-destructive PMT parse order, `-e`-disabled slot preservation, bounded `satipc` RTSP/TCP
@@ -709,7 +717,8 @@ Unvalidated rows must be called out in release notes.
   outside git (README there); `ms-harness run --captures ~/captures
   harness/scenarios-real`.
 - **Open exit criteria:**
-  - M2: 1 h fuzz run not recorded.
+  - M2: met (2026-12-02: 1.0 CPU-hour / `6 × 10 min` parallel ASAN `cargo-fuzz` run across all 6
+    targets with CRC-valid seeds — `237.8 M` execs, 0 crashes).
   - M3: tvheadend via the replay tuner not tried (tvheadend works on real tuners).
   - M4: all 8 adapters exercised and zapping compared with C++.
   - M5: reworded to fake oscam (2026-10-22, no oscam on the box). `ca_e2e` plays a

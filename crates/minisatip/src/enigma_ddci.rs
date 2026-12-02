@@ -3,8 +3,6 @@
 
 use std::collections::BTreeSet;
 use std::io;
-use std::sync::Arc;
-use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::Duration;
 
 use ms_ca_drivers::ddci::tsclk_pick;
@@ -235,7 +233,7 @@ pub(crate) struct EnigmaDdciReader<D: LoopbackDemuxOps> {
     active_pids: BTreeSet<u16>,
     hub: DdciHub,
     aid: usize,
-    shed_bytes: Arc<AtomicU64>,
+    shed_bytes: u64,
 }
 
 impl<D: LoopbackDemuxOps> EnigmaDdciReader<D> {
@@ -245,13 +243,13 @@ impl<D: LoopbackDemuxOps> EnigmaDdciReader<D> {
             active_pids: BTreeSet::new(),
             hub,
             aid,
-            shed_bytes: Arc::new(AtomicU64::new(0)),
+            shed_bytes: 0,
         }
     }
 
     #[cfg(test)]
     pub(crate) fn shed_bytes(&self) -> u64 {
-        self.shed_bytes.load(Ordering::Relaxed)
+        self.shed_bytes
     }
 
     fn output_shed(&mut self) {
@@ -259,7 +257,7 @@ impl<D: LoopbackDemuxOps> EnigmaDdciReader<D> {
         let left = self.hub.lock().ddci.reset_output_fifo(self.aid);
         let total = drained.saturating_add(left);
         if total > 0 {
-            self.shed_bytes.fetch_add(total as u64, Ordering::Relaxed);
+            self.shed_bytes = self.shed_bytes.saturating_add(total as u64);
             ms_log::log!(
                 "DDCI {}: tune shed {} demux + {} fifo bytes",
                 self.aid,
