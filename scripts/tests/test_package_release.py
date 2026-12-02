@@ -34,6 +34,7 @@ def workspace_version() -> str:
 
 class PackageReleaseTest(unittest.TestCase):
     def test_version_and_check_version(self) -> None:
+        self.assertNotEqual(SCRIPT.stat().st_mode & 0o111, 0, "package-release.sh must be executable")
         expected = workspace_version()
 
         res = run_script("version")
