@@ -82,8 +82,7 @@ impl CertCtx {
                 Err(error) => Err(error),
             }
         });
-        // OpenSSL normalizes a callback-rejected OK to UNSPECIFIED after the
-        // call, so record the error the callback itself saw.
+        // Record the verify error the callback itself saw.
         #[cfg(test)]
         self.last_error.set(ffi::last_callback_error());
         result.unwrap_or(false)
