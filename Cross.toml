@@ -1,4 +1,5 @@
 [build.env]
 passthrough = [
     "SOURCE_DATE_EPOCH",
+    "CARGO_TARGET_MIPSEL_UNKNOWN_LINUX_MUSL_RUSTFLAGS",
 ]

@@ -188,6 +188,8 @@ jobs:
 
       - name: Build static musl binary (tier-3 nightly + build-std)
         if: ${{ steps.gate.outputs.run == 'true' && matrix.build_std }}
+        env:
+          CARGO_TARGET_MIPSEL_UNKNOWN_LINUX_MUSL_RUSTFLAGS: "-C target-feature=+crt-static -C relocation-model=static"
         run: >-
           cross +nightly build -Zbuild-std=std,panic_abort
           --release -p minisatip --target "${{ matrix.target }}"
@@ -204,10 +206,16 @@ jobs:
             ver="$("$binary" --version)"
             echo "$ver"
             grep -q "minisatip version ${{ needs.verify.outputs.version }}" <<< "$ver"
+            # C++ usage() exits 1 on --help.
+            help_out="$("$binary" --help || true)"
+            grep -q -- "--ci-plus" <<< "$help_out"
+            grep -q -- "--ci-plus-certs" <<< "$help_out"
             if [ "${{ matrix.variant }}" = "ci-plus" ]; then
-              help_out="$("$binary" --help)"
-              grep -q -- "--ci-plus" <<< "$help_out"
-              grep -q -- "--ci-plus-certs" <<< "$help_out"
+              grep -q -- "--ci-plus-recovery" <<< "$help_out"
+              grep -q -- "--log-remote" <<< "$help_out"
+            else
+              ! grep -q -- "--ci-plus-recovery" <<< "$help_out"
+              ! grep -q -- "--log-remote" <<< "$help_out"
             fi
           fi
 
