@@ -16,8 +16,8 @@ and `armv7` Enigma2 box), passed its 7-day standard-mix soak test (`2c7ccbd`,
 2026-11-24 to 2026-12-01), and matched the C++ reference in steady-state
 decrypt-error and resource benchmarks ([docs/benchmarks-m9.md](docs/benchmarks-m9.md):
 `0.000` steady-state decrypt-error share, `0` scrambled packets after clear, `0`
-CC errors, and `4.23%` vs `2.23%` CPU on 2× HD DDCI after data-plane hot-path
-optimization).
+CC errors, and `2.57%` vs `2.23%` CPU on 2× HD DDCI after data-plane hot-path
+and idle-wakeup/pacing optimizations).
 
 - Upstream baseline: `catalinii/minisatip` `28dfd78` (with selected upstream fixes
   ported: `#1555` EMM ownership, `#1556` JSON/PIN/MMI safety, `#1558` late-CW

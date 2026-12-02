@@ -212,7 +212,7 @@ Each milestone lists exit criteria. Tick only when all criteria hold.
 ### M9 — Parity hardening
 - [ ] All C++ tests ported and passing; full harness suite clean
 - [x] Soak test on the box: 7 days as tvheadend backend, no regressions (passed 2026-11-24 to 2026-12-01 on `main` `2c7ccbd`; see "Soak")
-- [x] Memory/CPU/binary size comparison vs C++ documented (2026-12-02, `docs/benchmarks-m9.md`: static `musl` stripped sizes 1.59–1.94 MiB default / 1.67–2.04 MiB `diag-log` baseline, and 1.86–2.24 MiB with hot-crate `opt-level = 2`, vs 634 KiB dynamic C++; main-box 2× HD DDCI parity RSS 42.2–42.8 MiB vs 20.4 MiB C++ and CPU reduced from 16.09% to **4.23%** (`−73.7%` / `3.80×`) vs 2.23% C++ on `rs/dataplane-cpu-opt`, with the enigma2 box flat at 11.1 MiB RSS)
+- [x] Memory/CPU/binary size comparison vs C++ documented (2026-12-02, `docs/benchmarks-m9.md`: static `musl` stripped sizes 1.59–1.94 MiB default / 1.67–2.04 MiB `diag-log` baseline, and 1.86–2.29 MiB with hot-crate `opt-level = 2` + Phase 5, vs 634 KiB dynamic C++; main-box 2× HD DDCI parity RSS 42.2–42.8 MiB vs 20.4 MiB C++ and CPU reduced from 16.09% → 4.23% (`ca186fd`) → **2.57%** (`−84.0%` / `6.26×`, `bb3e1d0`) vs 2.23% C++, with the enigma2 box flat at 11.1 MiB RSS / `28.8 VCS/s` idle)
 - [x] Decrypt-error comparison vs C++ on the main box (`scripts/decerr.py`, `docs/logging-setup.md`, `docs/benchmarks-m9.md`): 0.000 steady-state `nonzero_share`, 0 scrambled packets after clear, and 0 CC errors across 1.34 M Rust ES packets vs 1.19 M C++ ES packets under matching 2× HD DDCI load
 - [x] `-k` (`emulate_pids_all`) and the enigma2 path: pids=all emulation (#45), demux
   modes 1-3 (#46), enigma2 detection, FBC and `DMX_SET_SOURCE` (#47), CI routing
@@ -272,6 +272,18 @@ Each milestone lists exit criteria. Tick only when all criteria hold.
   Reduced live main-box 2× HD DDCI CPU from **16.09% → 4.23%** (`−73.7%` / `3.80×`; `AD`
   `6.36% → 1.14%` & `4.79% → 1.08%`, `AD8` `3.20% → 0.37%` = `8.65×`) with `0` scrambled packets,
   `0` CC errors, and 25/25 `ms-harness` parity
+- [x] Idle-wakeup & active DVB pacing CPU pass (`rs/idle-wakeup-cpu-opt`, `86a5dcb`..`bb3e1d0`,
+  `docs/benchmarks-m9.md` §5): eventfd-interruptible `poll(2)` on `CA_poll`, idle CI/DVB waits
+  (`1000 ms`), TCP accept loops (`1000 ms`), and persistent idle connections (`1000 ms`);
+  `main` idle tick raised to C++ `SELECT_TIMEOUT` (`100 ms`) with coalesced `EventWake`, lazy
+  HTTP-only `web_state`/`web_decerr`, `sync_version`-gated `sync_requested_pids`, lock-free
+  `DdciHub::sync_version()`, steady-state `TablePackets` coalescing (immediate for 3 s on
+  tune/PID/filter changes and always for DVBAPI), and `udp_threshold`-aligned (`26 ms`) active
+  Linux DVB read pacing. Cut 2× HD DDCI parity CPU further from **4.23% → 2.57%** (`−84.0%` /
+  `6.26×` vs baseline, within `0.34%` of C++ `2.23%` at `10.72 Mbps` vs `9.96 Mbps`; `AD8`
+  `0.26%` vs C++ `0.27%`, `CA_poll` `0.03%`, `AD9` `0.00%`, `main` `0.24%`), cut deployed 1× HD
+  DDCI wakeups `2×` (`603.8 → 302.3 VCS/s`, `3.81% → 1.81%` CPU), and dropped Enigma2 idle
+  wakeups to `28.8 VCS/s` (`CA_poll` `80.2 → 2.0 VCS/s`, `7.3 MiB` RSS)
 - [x] Upstream #1565 (`fix-1565-ddci-sdt17`): reserve DDCI PID 17 for generated SDT and
   ignore transponder PID 0/17 mappings (avoiding the `dd_ad[0] = 17` reverse-table
   overwrite and CI-side PID 0 teardown traps)
@@ -404,15 +416,15 @@ Each milestone lists exit criteria. Tick only when all criteria hold.
 
 | Feature | Validated on | How |
 |---|---|---|
-| Linux DVB, 8 tuners | user's box | real: FTA/scrambled through tvheadend; 7-day M9 soak passed (`2c7ccbd`), now running `f2eb487` |
-| DDCI, 1 CAM | user's box | real: a CI+ CAM in plain-CI mode on a DuoFlex CI, `-c 8:**2`, 7-day soak + `DEV-304` idle-edge writer + `decerr.py` benchmark (`docs/benchmarks-m9.md`: 0 steady-state decrypt errors, 0 CC errors, 4.23% CPU on 2× HD DDCI) |
+| Linux DVB, 8 tuners | user's box | real: FTA/scrambled through tvheadend; 7-day M9 soak passed (`2c7ccbd`), now running `bb3e1d0` |
+| DDCI, 1 CAM | user's box | real: a CI+ CAM in plain-CI mode on a DuoFlex CI, `-c 8:**2`, 7-day soak + `DEV-304` idle-edge writer + `decerr.py` benchmark (`docs/benchmarks-m9.md`: 0 steady-state decrypt errors, 0 CC errors, 2.57% CPU on 2× HD DDCI vs 2.23% C++) |
 | CI+ CAM in CI-compatible mode | user's box | real: the same CI+ CAM on a DuoFlex CI |
 | Multi-CAM | — | fake CAM only (`--ca-balance` unit tests) |
 | DVBAPI / oscam | — | fake oscam only (scenarios 16–18); no oscam on the box |
 | Unicable/JESS | — | tests + external testers |
 | CI+ | user's box (once) + external testers | real (2026-10-24, `ci-plus-vendored`) + unit tests; experimental until broader external validation |
 | SAT>IP client | TBD | unit tests + real server if available |
-| Enigma2 (armv7, demux mode 3, `-k`) | user's enigma2 box | real: 7-day soak (323/323 FTA streams, 11.1 MiB flat RSS), now running `f2eb487`; live CI routing and opt-in `--enigma-ddci` (`#1527`, `DEV-306`) untested (no CAM in that box) |
+| Enigma2 (armv7, demux mode 3, `-k`) | user's enigma2 box | real: 7-day soak (323/323 FTA streams, 11.1 MiB flat RSS), now running `bb3e1d0` (`28.8 VCS/s` idle, `7.3 MiB` RSS); live CI routing and opt-in `--enigma-ddci` (`#1527`, `DEV-306`) untested (no CAM in that box) |
 | Netceiver (parked), hw descrambler | — | tests only |
 
 Unvalidated rows must be called out in release notes.
@@ -462,9 +474,9 @@ Unvalidated rows must be called out in release notes.
 - Verified 2026-11-19 multi-model code review items (see M10 checklist: `V-01`–`V-14` Rust port
   fixes, `U-01`–`U-09` upstream C++ `DEV-xxx` / PR candidates, `LOW` hardening and
   `ms-harness`/`ms-fakecam` hygiene)
-- Data-plane CPU optimization (`docs/benchmarks-m9.md` — completed in `rs/dataplane-cpu-opt`:
-  reduced 2× HD DDCI CPU from 16.09% to 4.23% while keeping static `musl` binaries `< 3 MB`;
-  remaining ~2% gap vs C++ is kernel wakeup cadence on `main` 50 Hz / `CA_poll` 100 Hz / idle CI)
+- Data-plane & idle-wakeup CPU optimization (`docs/benchmarks-m9.md` — completed in
+  `rs/dataplane-cpu-opt` + `rs/idle-wakeup-cpu-opt`: reduced 2× HD DDCI CPU from 16.09% → 4.23%
+  → 2.57% vs 2.23% C++ while keeping static `musl` binaries `2.00–2.29 MiB < 3 MB`)
 - Prometheus metrics endpoint
 - Typed config file alongside CLI flags
 - JSON status API
@@ -477,9 +489,9 @@ Unvalidated rows must be called out in release notes.
   25/25 harness parity); M10 improvements in progress (`DEV-303`–`DEV-306`, data-plane CPU
   optimization) ahead of the upstream-vs-separate decision.
 - **Deployed (2026-10-24, updated 2026-12-02):** minisatip-rs replaces the C++ build on both boxes.
-  - Both boxes are live-running `main` (`f2eb487`, `diag-log`, pushed to `origin/main`): main box
-    (`x86_64`, `2.28 MiB`, SHA-256 `794b504b`, rollback `f74d980` / `aebb474` / `2c7ccbd`) and
-    enigma2 box (`armv7`, `2.00 MiB`, SHA-256 `c4f706a9`, `-E`, no CAM, rollback `pre-f2eb487` /
+  - Both boxes are live-running `bb3e1d0` (`diag-log`): main box (`x86_64`, `2.29 MiB`, SHA-256
+    `61f2d4d4`, rollback `86a5dcb` / `f2eb487` / `f74d980` / `aebb474` / `2c7ccbd`) and enigma2 box
+    (`armv7`, `2.00 MiB`, SHA-256 `44ff23d8`, `-E`, no CAM, rollback `pre-bb3e1d0` / `pre-f2eb487` /
     `pre-f74d980` / `pre-2c7ccbd`).
   - Logs from both boxes and tvheadend go to a central Loki/Grafana host.
 - **Last session (2026-12-01/02, post-soak audit, GPL 2.0 switch, `#36` Phase C, `#1558`, `DEV-303`–`DEV-306`, M9 benchmarks, data-plane CPU opt, `#1527`, M10 review):** merged & pushed to `origin/main` (`6580030..f2eb487`):
@@ -739,7 +751,8 @@ Unvalidated rows must be called out in release notes.
   - M9: `test_utils.cpp` ported (9 of 12 tests, DEV-282); 7-day standard-mix soak passed
     2026-11-24 to 2026-12-01 on `main` (`2c7ccbd`, see "Soak"); C++ vs Rust binary-size,
     CPU/RSS, and `scripts/decerr.py` comparison documented in `docs/benchmarks-m9.md` (CPU
-    further cut from 16.09% to 4.23% in `rs/dataplane-cpu-opt`).
+    further cut from 16.09% → 4.23% in `rs/dataplane-cpu-opt` → 2.57% in `rs/idle-wakeup-cpu-opt`
+    vs 2.23% C++).
 - **Binary features (rs/binary-features):** `dvbcsa-icam` exposes iCAM CSA (the CW
   path already matched C++); CI checks it without linking. Netceiver is parked
   (§3): the binary is built without it, so `-n` is unknown as in C++.
