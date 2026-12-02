@@ -2420,6 +2420,10 @@ impl<S: CaSink> CaSink for Offering<S> {
     fn accepts_service(&self, service: &CaService) -> bool {
         self.inner.accepts_service(service)
     }
+
+    fn close_dev(&mut self, aid: usize) {
+        self.inner.close_dev(aid);
+    }
 }
 
 impl CaSink for DvbapiSink {

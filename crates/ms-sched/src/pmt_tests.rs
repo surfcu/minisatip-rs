@@ -94,6 +94,7 @@ struct CaLog {
     add_seq: i32,
     del_seq: i32,
     failed_adds: i32,
+    close_dev_calls: Vec<usize>,
 }
 
 impl Default for CaLog {
@@ -111,6 +112,7 @@ impl Default for CaLog {
             add_seq: 0,
             del_seq: 0,
             failed_adds: 0,
+            close_dev_calls: Vec::new(),
         }
     }
 }
@@ -161,6 +163,10 @@ impl CaSink for FakeCa {
             log.del_seq = log.seq;
         }
         TablesResult::Ok
+    }
+
+    fn close_dev(&mut self, aid: usize) {
+        self.0.borrow_mut().close_dev_calls.push(aid);
     }
 }
 
@@ -2681,6 +2687,39 @@ fn ca_masks_follow_registration_and_restart() {
 
     sched.close_ca_for_adapter(0);
     assert_eq!(sched.adapter_ca_mask(0), 0);
+    assert_eq!(log.borrow().close_dev_calls, vec![0]);
+}
+
+#[test]
+fn close_ca_for_adapter_dispatches_per_ca_bit_and_remove_adapter_closes() {
+    let mut sched = test_sched(AdapterType::Dvb);
+    let log0 = Rc::new(RefCell::new(CaLog::default()));
+    let log1 = Rc::new(RefCell::new(CaLog::default()));
+    let log2 = Rc::new(RefCell::new(CaLog::default()));
+    let _ca0 = sched.add_ca(Box::new(FakeCa(Rc::clone(&log0))));
+    let ca1 = sched.add_ca(Box::new(FakeCa(Rc::clone(&log1))));
+    let ca2 = sched.add_ca(Box::new(FakeCa(Rc::clone(&log2))));
+
+    // Leave CA 0 unset so bit-shifting across non-zero slots is exercised (#1586).
+    sched.init_ca_for_adapter(0, ca1);
+    sched.init_ca_for_adapter(0, ca2);
+    sched.close_ca_for_adapter(0);
+    assert!(log0.borrow().close_dev_calls.is_empty());
+    assert_eq!(log1.borrow().close_dev_calls, vec![0]);
+    assert_eq!(log2.borrow().close_dev_calls, vec![0]);
+    assert_eq!(sched.adapter_ca_mask(0), 0);
+
+    // Second close is a no-op once ca_mask is cleared.
+    sched.close_ca_for_adapter(0);
+    assert_eq!(log1.borrow().close_dev_calls, vec![0]);
+    assert_eq!(log2.borrow().close_dev_calls, vec![0]);
+
+    // remove_adapter dispatches close_dev before dropping the adapter slot.
+    sched.init_ca_for_adapter(0, ca2);
+    assert!(sched.remove_adapter(0).is_some());
+    assert!(log0.borrow().close_dev_calls.is_empty());
+    assert_eq!(log1.borrow().close_dev_calls, vec![0]);
+    assert_eq!(log2.borrow().close_dev_calls, vec![0, 0]);
 }
 
 /// Makes `id` a running service on adapter 0 with claims on `pmt_pid` and `stream_pid`,

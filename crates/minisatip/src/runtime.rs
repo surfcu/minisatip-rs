@@ -1716,7 +1716,6 @@ impl Runtime {
     }
 
     fn shutdown(&mut self) {
-        self.ca.shutdown();
         let ids: Vec<i32> = self.outputs.keys().copied().collect();
         for id in ids {
             self.stop_output(id);
@@ -1728,6 +1727,10 @@ impl Runtime {
         for handle in self.handles.drain(..).flatten() {
             handle.stop();
         }
+        for aid in 0..ms_sched::MAX_ADAPTERS {
+            self.session.scheduler_mut().close_ca_for_adapter(aid);
+        }
+        self.ca.shutdown();
         #[cfg(feature = "srt")]
         {
             let had_listener = self.session.srt_listener().is_some();

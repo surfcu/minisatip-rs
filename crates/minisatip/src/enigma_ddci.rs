@@ -1319,6 +1319,18 @@ mod tests {
         sink.del_pmt(&svc2);
         assert_eq!(sink.add_pmt(&svc1, false), TablesResult::Ok);
         assert_eq!(unpauses.load(Ordering::Relaxed), 2);
+
+        // close_dev closes loopback 10 and releases its slot, while sparing hardware DDCI 8.
+        hub.open_device(8, Box::new(crate::ddci::NullWriter), false);
+        assert!(hub.lock().ddci.loopback_owns_slot(0));
+        sink.close_dev(8);
+        assert!(
+            hub.has_writer(8),
+            "hardware DDCI writer must not be removed by close_loopback_device"
+        );
+        sink.close_dev(10);
+        assert!(!hub.lock().ddci.loopback_owns_slot(0));
+        assert!(!hub.has_writer(10));
     }
 
     #[cfg(all(feature = "linux-dvb", target_os = "linux"))]

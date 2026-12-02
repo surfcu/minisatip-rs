@@ -387,6 +387,11 @@ impl<S: CaSink, C: PolicyClock> CaSink for PolicySink<S, C> {
         }
         false
     }
+
+    fn close_dev(&mut self, aid: usize) {
+        let _ = self.flush_adapter(aid);
+        self.inner.close_dev(aid);
+    }
 }
 
 #[cfg(test)]
@@ -789,5 +794,50 @@ mod tests {
         // Closing the last stream stops the PMT during update_pids and flushes the leave before standby.
         sched.close_adapter_for_stream(0, 0);
         assert_eq!(*dels.borrow(), vec![pmt_id as usize]);
+    }
+
+    #[test]
+    fn close_dev_flushes_pending_leave_before_closing_inner() {
+        use std::cell::RefCell;
+        use std::rc::Rc;
+
+        #[derive(Debug, PartialEq, Eq)]
+        enum Ev {
+            Del(usize),
+            CloseDev(usize),
+        }
+
+        struct OrderedSink(Rc<RefCell<Vec<Ev>>>);
+        impl CaSink for OrderedSink {
+            fn add_pmt(&mut self, _: &CaService, _: bool) -> TablesResult {
+                TablesResult::Ok
+            }
+            fn del_pmt(&mut self, service: &CaService) -> TablesResult {
+                self.0.borrow_mut().push(Ev::Del(service.pmt_id));
+                TablesResult::Ok
+            }
+            fn close_dev(&mut self, aid: usize) {
+                self.0.borrow_mut().push(Ev::CloseDev(aid));
+            }
+        }
+
+        let events = Rc::new(RefCell::new(Vec::new()));
+        let cfg = CaPolicyConfig {
+            lazy_leave_ms: 10_000,
+            rejoin_debounce_ms: 0,
+        };
+        let mut policy = PolicySink::with_clock(
+            OrderedSink(Rc::clone(&events)),
+            cfg,
+            ManualPolicyClock::new(0),
+        );
+        let service = svc(7, 2, 700, 1);
+        assert_eq!(policy.add_pmt(&service, false), TablesResult::Ok);
+        assert_eq!(policy.del_pmt(&service), TablesResult::Ok);
+        assert!(events.borrow().is_empty());
+
+        policy.close_dev(2);
+        assert_eq!(*events.borrow(), vec![Ev::Del(7), Ev::CloseDev(2)]);
+        assert_eq!(policy.pending_len(), 0);
     }
 }

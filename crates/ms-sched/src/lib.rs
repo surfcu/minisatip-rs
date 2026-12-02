@@ -518,6 +518,7 @@ impl Scheduler {
     /// Removes the adapter at `aid` (`disable_satip_server`: `a[i]->type = 0`).
     pub fn remove_adapter(&mut self, aid: usize) -> Option<Adapter> {
         if aid < MAX_ADAPTERS {
+            self.close_ca_for_adapter(aid);
             let removed = self.adapters[aid].take().map(|adapter| *adapter);
             if removed.is_some() {
                 self.bump_sync_version();

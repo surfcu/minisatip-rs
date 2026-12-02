@@ -280,6 +280,8 @@ pub trait CaSink {
     fn drop_pending(&mut self, _pmt_id: usize, _generation: u64) -> bool {
         false
     }
+    /// Releases CA device state for an adapter being closed (`ca_close_dev`).
+    fn close_dev(&mut self, _aid: usize) {}
 }
 
 /// PMT slots, filter slots and registered CAs.
@@ -1366,11 +1368,24 @@ impl Scheduler {
         }
     }
 
-    /// Clears every CA of the adapter (`tables_close_device`).
+    /// Notifies every CA handling `aid` (`ca_close_dev`) and clears `ca_mask`
+    /// (`tables_close_device`, #1586).
     pub fn close_ca_for_adapter(&mut self, aid: usize) {
-        if let Some(adapter) = self.adapter_mut_inner(aid)
-            && adapter.ca_mask != 0
-        {
+        let Some(mask) = self.adapter(aid).map(|adapter| adapter.ca_mask) else {
+            return;
+        };
+        if mask == 0 {
+            return;
+        }
+        for (slot, sink) in self.pmt.ca.iter_mut().enumerate() {
+            let bit = 1u64.checked_shl(slot as u32).unwrap_or(0);
+            if mask & bit != 0
+                && let Some(sink) = sink.as_mut()
+            {
+                sink.close_dev(aid);
+            }
+        }
+        if let Some(adapter) = self.adapter_mut_inner(aid) {
             adapter.ca_mask = 0;
             self.bump_sync_version();
         }

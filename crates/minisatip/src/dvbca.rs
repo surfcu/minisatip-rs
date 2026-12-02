@@ -234,6 +234,7 @@ impl WindowRecorder {
 /// Messages to the worker.
 enum Request {
     Init(AdapterInfo),
+    CloseDev(usize),
     ClaimLoopbackSlot(u32),
     ReleaseLoopbackSlot(u32),
     AddPmt {
@@ -501,6 +502,11 @@ impl Dvbca {
         self.send_req(Request::DelPmt { adapter, pmt_id });
     }
 
+    /// Closes an `INACTIVE` CA slot for `adapter` (`dvbca_close_dev`).
+    pub fn close_dev(&self, adapter: usize) {
+        self.send_req(Request::CloseDev(adapter));
+    }
+
     /// Replaces the requested `(adapter, pid)` set the worker's CAPMTs filter on.
     pub fn set_requested_pids(&self, pids: BTreeSet<(u16, u16)>) {
         self.send_req(Request::RequestedPids(pids));
@@ -674,6 +680,13 @@ impl ms_sched::pmt::CaSink for DvbcaSink {
             .is_none_or(|caids| {
                 caids.is_empty() || service.ca.iter().any(|ca| caids.contains(&ca.caid))
             })
+    }
+
+    fn close_dev(&mut self, aid: usize) {
+        self.pending
+            .borrow_mut()
+            .retain(|_, offer| usize::from(offer.program.adapter) != aid);
+        self.dvbca.close_dev(aid);
     }
 }
 
@@ -946,6 +959,19 @@ impl Worker {
         match request {
             Request::ClaimLoopbackSlot(slot) => self.registry.claim_loopback_slot(slot),
             Request::ReleaseLoopbackSlot(slot) => self.registry.release_loopback_slot(slot),
+            Request::CloseDev(adapter) => {
+                let info = self
+                    .adapters
+                    .get(&adapter)
+                    .copied()
+                    .unwrap_or_else(|| AdapterInfo::dvb(adapter as i32, 0, 0));
+                if info.loopback
+                    && let Some(slot) = info.ci_slot
+                {
+                    self.registry.release_loopback_slot(slot);
+                }
+                self.registry.close_dev(&info);
+            }
             Request::Init(info) => {
                 let Ok(id) = usize::try_from(info.id) else {
                     return;
@@ -1682,6 +1708,80 @@ mod tests {
             .map(|p| p.number())
             .collect();
         assert_eq!(programs, [0x64]);
+    }
+
+    #[test]
+    fn close_dev_tears_down_only_inactive_slot_and_clears_pending() {
+        let cam = Arc::new(Mutex::new(FakeCam::new(
+            CamConfig::default(),
+            Arc::new(ms_fakecam::ManualClock::new(0)),
+        )));
+        let (tx, _rx) = mpsc::channel();
+        let mut worker = Worker::new(
+            DvbcaSettings::from_options(&Options::default()),
+            Box::new(CamOpener(Arc::clone(&cam))),
+            Arc::new(ManualClock::new(0, 1_700_000_000)),
+            tx,
+        );
+        worker.handle(Request::Init(AdapterInfo::dvb(0, 0, 0)));
+        for _ in 0..40 {
+            worker.service();
+            if worker
+                .registry
+                .get(0)
+                .is_some_and(|d| d.state == CaState::Initialized)
+            {
+                break;
+            }
+        }
+        assert_eq!(worker.registry.get(0).unwrap().state, CaState::Initialized);
+        assert!(worker.registry.get(0).unwrap().has_link());
+
+        // Initialized slot is spared by dvbca_close_dev.
+        worker.handle(Request::CloseDev(0));
+        worker.service();
+        assert!(worker.registry.get(0).unwrap().has_link());
+
+        // Inactive slot is torn down by dvbca_close_dev.
+        worker.registry.get_mut(0).unwrap().state = CaState::Inactive;
+        worker.handle(Request::CloseDev(0));
+        worker.service();
+        assert!(!worker.registry.get(0).unwrap().has_link());
+
+        // DvbcaSink::close_dev clears pending offers only for the closed adapter.
+        let dvbca = Rc::new(
+            Dvbca::spawn(
+                DvbcaSettings::from_options(&Options::default()),
+                Box::new(CamOpener(Arc::clone(&cam))),
+                Arc::new(ManualClock::new(0, 1_700_000_000)),
+            )
+            .unwrap(),
+        );
+        let pending: PendingOffers = Rc::default();
+        let (_tx0, rx0) = mpsc::channel();
+        let (_tx1, rx1) = mpsc::channel();
+        let mut p0 = program_from_service(&service(0x0B00));
+        p0.adapter = 0;
+        let mut p1 = program_from_service(&service(0x0B00));
+        p1.adapter = 1;
+        pending.borrow_mut().insert(
+            10,
+            PendingOffer {
+                rx: rx0,
+                program: p0,
+            },
+        );
+        pending.borrow_mut().insert(
+            11,
+            PendingOffer {
+                rx: rx1,
+                program: p1,
+            },
+        );
+        let mut sink = DvbcaSink::new(Rc::clone(&dvbca), Rc::default(), Rc::clone(&pending));
+        sink.close_dev(0);
+        assert!(!pending.borrow().contains_key(&10));
+        assert!(pending.borrow().contains_key(&11));
     }
 
     /// Host-to-CAM APDUs with `tag` the fake CAM has seen.

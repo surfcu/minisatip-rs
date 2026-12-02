@@ -906,10 +906,12 @@ impl DdciHub {
     }
 
     /// Stops a loopback writer and releases its CI slot claim (`ddci_close_adapter`).
-    #[allow(dead_code)]
     pub(crate) fn close_loopback_device(&self, aid: usize) -> Option<u32> {
         let (old_writer, released) = {
             let mut state = self.lock();
+            if !state.ddci.is_loopback(aid) {
+                return None;
+            }
             state.first_channel_hooks.remove(&aid);
             let writer = state.writers.remove(&aid);
             let slot = state.ddci.release_loopback_claim(aid);
@@ -928,6 +930,11 @@ impl DdciHub {
         for writer in writers {
             writer.flush();
         }
+    }
+
+    #[cfg(test)]
+    pub(crate) fn has_writer(&self, aid: usize) -> bool {
+        self.lock_stage().writers.contains_key(&aid)
     }
 
     #[cfg(test)]
@@ -1103,6 +1110,10 @@ impl CaSink for DdciSink {
         hub.ddci.del_pmt(service.adapter as u16, &program);
         hub.programs.del(service.pmt_id as i32);
         TablesResult::Ok
+    }
+
+    fn close_dev(&mut self, aid: usize) {
+        let _ = self.hub.close_loopback_device(aid);
     }
 }
 

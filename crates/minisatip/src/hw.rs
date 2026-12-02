@@ -128,6 +128,14 @@ impl<D: CaDevice + Send + 'static> CaSink for HwSink<D> {
         }
         TablesResult::Ok
     }
+
+    fn close_dev(&mut self, aid: usize) {
+        self.pmts.retain(|_, p| p.adapter != Some(aid));
+        if let Some(ad) = self.hw.adapters().get(&aid).copied() {
+            let mut hw = self.hw.hw.lock().unwrap_or_else(|e| e.into_inner());
+            hw.close_dev(&ad);
+        }
+    }
 }
 
 #[cfg(test)]
@@ -194,5 +202,20 @@ mod tests {
         let before = calls().len();
         assert_eq!(sink.del_pmt(&service(&[0x101])), TablesResult::Ok);
         assert!(calls().len() > before, "del_pmt did not unbind");
+
+        sink.close_dev(0);
+        let closes = || {
+            hw.hw
+                .lock()
+                .unwrap()
+                .device()
+                .calls
+                .iter()
+                .filter(|c| matches!(c, ms_ca_drivers::hw_descrambler::fake::CaCall::Close(_)))
+                .count()
+        };
+        assert_eq!(closes(), 1, "close_dev must close the shared ca_fd once");
+        sink.close_dev(0);
+        assert_eq!(closes(), 1, "repeated close_dev must not double-close");
     }
 }
