@@ -109,12 +109,18 @@ impl Server {
                     "minisatip exited during startup: {status}"
                 )));
             }
-            if TcpStream::connect_timeout(
+            let rtsp_ready = TcpStream::connect_timeout(
                 &format!("127.0.0.1:{rtsp_port}").parse().expect("addr"),
                 Duration::from_millis(100),
             )
-            .is_ok()
-            {
+            .is_ok();
+            let http_ready = rtsp_ready
+                && TcpStream::connect_timeout(
+                    &format!("127.0.0.1:{http_port}").parse().expect("addr"),
+                    Duration::from_millis(100),
+                )
+                .is_ok();
+            if http_ready {
                 break;
             }
             if Instant::now() >= deadline {
@@ -1375,12 +1381,18 @@ fn config_file_mmi_json_and_prometheus_metrics_work_end_to_end() -> io::Result<(
                 "minisatip exited early: {status}"
             )));
         }
-        if TcpStream::connect_timeout(
-            &format!("127.0.0.1:{http_port}").parse().expect("addr"),
+        let rtsp_ready = TcpStream::connect_timeout(
+            &format!("127.0.0.1:{rtsp_port}").parse().expect("addr"),
             Duration::from_millis(100),
         )
-        .is_ok()
-        {
+        .is_ok();
+        let http_ready = rtsp_ready
+            && TcpStream::connect_timeout(
+                &format!("127.0.0.1:{http_port}").parse().expect("addr"),
+                Duration::from_millis(100),
+            )
+            .is_ok();
+        if http_ready {
             break;
         }
         if Instant::now() >= deadline {
