@@ -1,0 +1,18 @@
+# Sample systemd unit for minisatip-rs.
+# Set extra CLI flags in /etc/default/minisatip-rs (MINISATIP_OPTS="...") or via `systemctl edit minisatip-rs`.
+
+[Unit]
+Description=minisatip-rs SAT>IP server
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+EnvironmentFile=-/etc/default/minisatip-rs
+ExecStart=/usr/local/bin/minisatip -f -R /usr/local/share/minisatip/html $MINISATIP_OPTS
+Restart=on-failure
+RestartSec=5
+LimitNOFILE=65536
+
+[Install]
+WantedBy=multi-user.target

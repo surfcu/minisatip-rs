@@ -1,0 +1,352 @@
+name: Release
+
+on:
+  push:
+    tags:
+      - "v*"
+  workflow_dispatch:
+    inputs:
+      include_mipsel:
+        description: "Build experimental mipsel-unknown-linux-musl target"
+        type: boolean
+        default: true
+
+permissions:
+  contents: read
+
+env:
+  CARGO_TERM_COLOR: always
+
+jobs:
+  verify:
+    name: Verify tag, lints and tests
+    runs-on: ubuntu-latest
+    outputs:
+      version: ${{ steps.meta.outputs.version }}
+      release_tag: ${{ steps.meta.outputs.release_tag }}
+      prerelease: ${{ steps.meta.outputs.prerelease }}
+      source_date_epoch: ${{ steps.meta.outputs.source_date_epoch }}
+    steps:
+      - uses: actions/checkout@v7
+
+      - name: Resolve release metadata
+        id: meta
+        run: |
+          if [[ "${GITHUB_REF}" == refs/tags/v* ]]; then
+            version="$(scripts/package-release.sh check-version "${GITHUB_REF_NAME}")"
+            release_tag="${GITHUB_REF_NAME}"
+            if [[ "${release_tag}" == *-* ]]; then
+              prerelease="true"
+            else
+              prerelease="false"
+            fi
+          else
+            version="$(scripts/package-release.sh version)"
+            release_tag="v${version}-dev.${GITHUB_SHA:0:7}"
+            prerelease="true"
+          fi
+          epoch="$(git show -s --format=%ct HEAD)"
+          {
+            echo "version=${version}"
+            echo "release_tag=${release_tag}"
+            echo "prerelease=${prerelease}"
+            echo "source_date_epoch=${epoch}"
+          } >> "$GITHUB_OUTPUT"
+          echo "Release tag: ${release_tag} (version ${version}, prerelease=${prerelease}, epoch=${epoch})"
+
+      - name: Install OpenSSL
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends libssl-dev pkg-config
+
+      - name: Install Rust
+        uses: dtolnay/rust-toolchain@master
+        with:
+          toolchain: stable
+          components: clippy, rustfmt
+
+      - name: Check formatting
+        run: cargo fmt --all --check
+
+      - name: Clippy
+        run: |
+          cargo clippy --workspace --all-targets -- -D warnings
+          cargo clippy -p ms-ca-drivers -p minisatip --all-targets --features ci-plus,ms-fakecam/ci-plus -- -D warnings
+          cargo clippy -p minisatip -p ms-log -p ms-config -p ms-net -p ms-sched -p ms-ca-drivers --all-targets --features ms-log/diag-log,ms-config/diag-log,ms-net/diag-log,ms-ca-drivers/diag-log,minisatip/diag-log -- -D warnings
+
+      - name: Tests
+        run: |
+          cargo test --workspace
+          cargo test -p ms-ca-drivers -p minisatip --features ci-plus,ms-fakecam/ci-plus
+          cargo test -p minisatip --features diag-log,ci-plus
+          python3 -m unittest discover -s scripts/tests -v
+
+  build:
+    name: Build (${{ matrix.target }}, ${{ matrix.variant }})
+    needs: verify
+    runs-on: ubuntu-latest
+    continue-on-error: ${{ matrix.experimental }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - target: x86_64-unknown-linux-musl
+            variant: standard
+            features: ""
+            toolchain: stable
+            build_std: false
+            experimental: false
+            max_size_bytes: 3145728
+          - target: armv7-unknown-linux-musleabihf
+            variant: standard
+            features: ""
+            toolchain: stable
+            build_std: false
+            experimental: false
+            max_size_bytes: 3145728
+          - target: aarch64-unknown-linux-musl
+            variant: standard
+            features: ""
+            toolchain: stable
+            build_std: false
+            experimental: false
+            max_size_bytes: 3145728
+          # mipsel is tier 3: nightly + build-std only; allowed to fail without blocking releases.
+          - target: mipsel-unknown-linux-musl
+            variant: standard
+            features: ""
+            toolchain: nightly
+            build_std: true
+            experimental: true
+            max_size_bytes: 3145728
+          # Static CI+ + diag-log variant with vendored OpenSSL; use `--ci-plus off` for plain CI.
+          - target: x86_64-unknown-linux-musl
+            variant: ci-plus
+            features: ci-plus-vendored,diag-log
+            toolchain: stable
+            build_std: false
+            experimental: false
+            max_size_bytes: 12582912
+          - target: armv7-unknown-linux-musleabihf
+            variant: ci-plus
+            features: ci-plus-vendored,diag-log
+            toolchain: stable
+            build_std: false
+            experimental: false
+            max_size_bytes: 12582912
+          - target: aarch64-unknown-linux-musl
+            variant: ci-plus
+            features: ci-plus-vendored,diag-log
+            toolchain: stable
+            build_std: false
+            experimental: false
+            max_size_bytes: 12582912
+    env:
+      SOURCE_DATE_EPOCH: ${{ needs.verify.outputs.source_date_epoch }}
+    steps:
+      - name: Check whether target is enabled
+        id: gate
+        run: |
+          if [ "${{ matrix.experimental }}" = "true" ] && [ "${{ github.event_name }}" = "workflow_dispatch" ] && [ "${{ inputs.include_mipsel }}" != "true" ]; then
+            echo "run=false" >> "$GITHUB_OUTPUT"
+            echo "Skipping optional target ${{ matrix.target }} (include_mipsel=false)."
+          else
+            echo "run=true" >> "$GITHUB_OUTPUT"
+          fi
+
+      - uses: actions/checkout@v7
+        if: ${{ steps.gate.outputs.run == 'true' }}
+
+      - name: Install Rust (stable target)
+        if: ${{ steps.gate.outputs.run == 'true' && !matrix.build_std }}
+        uses: dtolnay/rust-toolchain@master
+        with:
+          toolchain: ${{ matrix.toolchain }}
+          targets: ${{ matrix.target }}
+
+      - name: Install Rust (nightly + rust-src for build-std)
+        if: ${{ steps.gate.outputs.run == 'true' && matrix.build_std }}
+        uses: dtolnay/rust-toolchain@master
+        with:
+          toolchain: ${{ matrix.toolchain }}
+          components: rust-src
+
+      - name: Install cross
+        if: ${{ steps.gate.outputs.run == 'true' }}
+        uses: taiki-e/install-action@v2
+        with:
+          tool: cross
+
+      - name: Build static musl binary (stable)
+        if: ${{ steps.gate.outputs.run == 'true' && !matrix.build_std }}
+        run: |
+          if [ -n "${{ matrix.features }}" ]; then
+            cross build --release -p minisatip --features "${{ matrix.features }}" --target "${{ matrix.target }}"
+          else
+            cross build --release -p minisatip --target "${{ matrix.target }}"
+          fi
+
+      - name: Build static musl binary (tier-3 nightly + build-std)
+        if: ${{ steps.gate.outputs.run == 'true' && matrix.build_std }}
+        run: >-
+          cross +nightly build -Zbuild-std=std,panic_abort
+          --release -p minisatip --target "${{ matrix.target }}"
+
+      - name: Inspect and smoke-test binary
+        if: ${{ steps.gate.outputs.run == 'true' }}
+        run: |
+          binary="target/${{ matrix.target }}/release/minisatip"
+          info="$(file "$binary")"
+          echo "$info"
+          echo "$info" | grep -qi "ELF"
+          echo "$info" | grep -qi "static"
+          if [ "${{ matrix.target }}" = "x86_64-unknown-linux-musl" ]; then
+            ver="$("$binary" --version)"
+            echo "$ver"
+            grep -q "minisatip version ${{ needs.verify.outputs.version }}" <<< "$ver"
+            if [ "${{ matrix.variant }}" = "ci-plus" ]; then
+              help_out="$("$binary" --help)"
+              grep -q -- "--ci-plus" <<< "$help_out"
+              grep -q -- "--ci-plus-certs" <<< "$help_out"
+            fi
+          fi
+
+      - name: Package release archive
+        if: ${{ steps.gate.outputs.run == 'true' }}
+        run: |
+          scripts/package-release.sh bundle \
+            --version "${{ needs.verify.outputs.release_tag }}" \
+            --target "${{ matrix.target }}" \
+            --variant "${{ matrix.variant }}" \
+            --binary "target/${{ matrix.target }}/release/minisatip" \
+            --out dist \
+            --max-size-bytes "${{ matrix.max_size_bytes }}"
+
+      - name: Upload target archive
+        if: ${{ steps.gate.outputs.run == 'true' }}
+        uses: actions/upload-artifact@v7
+        with:
+          name: dist-${{ matrix.target }}-${{ matrix.variant }}
+          path: dist/minisatip-rs-*.tar.gz
+          if-no-files-found: error
+
+  package:
+    name: Assemble SHA256SUMS and bundle
+    needs: [verify, build]
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
+
+      - name: Download built archives
+        uses: actions/download-artifact@v7
+        with:
+          pattern: dist-*
+          path: dist
+          merge-multiple: true
+
+      - name: Verify required archives exist
+        run: |
+          tag="${{ needs.verify.outputs.release_tag }}"
+          required=(
+            "minisatip-rs-${tag}-x86_64-unknown-linux-musl.tar.gz"
+            "minisatip-rs-${tag}-armv7-unknown-linux-musleabihf.tar.gz"
+            "minisatip-rs-${tag}-aarch64-unknown-linux-musl.tar.gz"
+            "minisatip-rs-${tag}-x86_64-unknown-linux-musl-ci-plus.tar.gz"
+            "minisatip-rs-${tag}-armv7-unknown-linux-musleabihf-ci-plus.tar.gz"
+            "minisatip-rs-${tag}-aarch64-unknown-linux-musl-ci-plus.tar.gz"
+          )
+          for archive in "${required[@]}"; do
+            if [ ! -f "dist/${archive}" ]; then
+              echo "Missing required archive: dist/${archive}" >&2
+              exit 1
+            fi
+          done
+          if [ -f "dist/minisatip-rs-${tag}-mipsel-unknown-linux-musl.tar.gz" ]; then
+            echo "Optional mipsel-unknown-linux-musl archive is present."
+          else
+            echo "Optional mipsel-unknown-linux-musl archive was skipped or failed."
+          fi
+
+      - name: Generate and verify SHA256SUMS
+        run: scripts/package-release.sh checksums dist
+
+      - name: Write build summary
+        run: |
+          {
+            echo "### Release bundle \`${{ needs.verify.outputs.release_tag }}\`"
+            echo ""
+            echo "| Archive | Size (bytes) | SHA-256 |"
+            echo "|---|---:|---|"
+            while read -r hash name; do
+              size="$(stat -c '%s' "dist/${name}")"
+              echo "| \`${name}\` | ${size} | \`${hash}\` |"
+            done < dist/SHA256SUMS
+          } >> "$GITHUB_STEP_SUMMARY"
+
+      - name: Upload complete release bundle
+        uses: actions/upload-artifact@v7
+        with:
+          name: release-bundle-${{ needs.verify.outputs.release_tag }}
+          path: |
+            dist/minisatip-rs-*.tar.gz
+            dist/SHA256SUMS
+          if-no-files-found: error
+
+  publish:
+    name: Publish GitHub Release
+    needs: [verify, package]
+    if: startsWith(github.ref, 'refs/tags/v')
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - name: Download release bundle
+        uses: actions/download-artifact@v7
+        with:
+          name: release-bundle-${{ needs.verify.outputs.release_tag }}
+          path: dist
+
+      - name: Verify checksums before publishing
+        run: (cd dist && sha256sum -c SHA256SUMS)
+
+      - name: Create or update GitHub Release
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          RELEASE_TAG: ${{ needs.verify.outputs.release_tag }}
+          PRERELEASE: ${{ needs.verify.outputs.prerelease }}
+        run: |
+          cat > release-notes.md <<EOF
+          Static musl Linux release binaries for \`minisatip-rs\` (\`${RELEASE_TAG}\`).
+
+          ### Variants
+          - **Standard (\`minisatip-rs-${RELEASE_TAG}-<target>.tar.gz\`):** Zero-dependency static musl binary (\`< 3 MiB\` stripped) with Linux DVB, SAT>IP client, DDCI, plain CI, Enigma2 (including opt-in \`--enigma-ddci\`), and opt-in CAM recovery/policy flags.
+          - **CI+ + Diagnostics (\`minisatip-rs-${RELEASE_TAG}-<target>-ci-plus.tar.gz\`):** Static musl binary built with \`ci-plus-vendored,diag-log\` (statically linked OpenSSL). Supports runtime \`--ci-plus auto|off|<slots>\` and \`--ci-plus-certs <dir>\`, so the same binary can run in plain CI (\`--ci-plus off\`) or CI+ mode.
+
+          Each archive contains \`minisatip\`, \`html/\`, \`packaging/minisatip-rs.service\`, \`README.md\`, and \`LICENSE\`.
+
+          ### Verify downloads
+          \`\`\`sh
+          sha256sum -c --ignore-missing SHA256SUMS
+          \`\`\`
+          EOF
+
+          if gh release view "${RELEASE_TAG}" --repo "${GITHUB_REPOSITORY}" >/dev/null 2>&1; then
+            gh release upload "${RELEASE_TAG}" \
+              --repo "${GITHUB_REPOSITORY}" \
+              dist/minisatip-rs-*.tar.gz dist/SHA256SUMS --clobber
+          else
+            notes="$(cat release-notes.md)"
+            args=(
+              release create "${RELEASE_TAG}"
+              --repo "${GITHUB_REPOSITORY}"
+              --verify-tag
+              dist/minisatip-rs-*.tar.gz dist/SHA256SUMS
+              --title "minisatip-rs ${RELEASE_TAG}"
+              --notes "${notes}"
+              --generate-notes
+            )
+            if [ "${PRERELEASE}" = "true" ]; then
+              args+=(--prerelease)
+            fi
+            gh "${args[@]}"
+          fi

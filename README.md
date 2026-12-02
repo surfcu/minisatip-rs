@@ -160,6 +160,37 @@ Cross builds use [`cross`](https://github.com/cross-rs/cross); see
 mipsel). `scripts/check-cross.sh` type-checks the same targets locally. The C++
 reference build is also produced there (`scripts/build-cpp-reference.sh`).
 
+### Release packaging
+
+Pushing a version tag matching `[workspace.package].version` in `Cargo.toml`
+(e.g. `v0.1.1`, or a prerelease tag such as `v0.2.0-rc.1`) triggers
+[`.github/workflows/release.yml`](.github/workflows/release.yml), which re-runs
+the formatting/clippy/test gate and publishes `.tar.gz` bundles plus
+`SHA256SUMS`:
+
+- **Standard static `musl` (`< 3 MiB` stripped):** `x86_64-unknown-linux-musl`,
+  `armv7-unknown-linux-musleabihf`, `aarch64-unknown-linux-musl`, and
+  best-effort tier-3 `mipsel-unknown-linux-musl`.
+- **`ci-plus` static `musl` (`ci-plus-vendored,diag-log`):**
+  `x86_64-unknown-linux-musl`, `armv7-unknown-linux-musleabihf`, and
+  `aarch64-unknown-linux-musl` (supports runtime `--ci-plus auto|off|<slots>`).
+
+Each archive contains `minisatip`, `html/`, the sample systemd unit
+[`packaging/minisatip-rs.service`](packaging/minisatip-rs.service), `README.md`,
+and `LICENSE`. You can also run a dry-run build from the GitHub Actions
+`Release` workflow (`workflow_dispatch`) without creating a release, or build
+local archives with `scripts/package-release.sh`:
+
+```sh
+scripts/package-release.sh bundle \
+  --version v0.1.1 \
+  --target x86_64-unknown-linux-musl \
+  --binary target/x86_64-unknown-linux-musl/release/minisatip \
+  --out dist \
+  --max-size-bytes 3145728
+scripts/package-release.sh checksums dist
+```
+
 The differential harness runs both binaries over the YAML scenarios in
 `harness/scenarios/` and diffs normalised RTSP/HTTP/RTP output. See
 [docs/harness.md](docs/harness.md) for the scenario format, normalisation rules

@@ -1,0 +1,4 @@
+[build.env]
+passthrough = [
+    "SOURCE_DATE_EPOCH",
+]
