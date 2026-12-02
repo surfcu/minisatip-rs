@@ -16,8 +16,8 @@ and `armv7` Enigma2 box), passed its 7-day standard-mix soak test (`2c7ccbd`,
 2026-11-24 to 2026-12-01), and matched the C++ reference in steady-state
 decrypt-error and resource benchmarks ([docs/benchmarks-m9.md](docs/benchmarks-m9.md):
 `0.000` steady-state decrypt-error share, `0` scrambled packets after clear, `0`
-CC errors, and `2.57%` vs `2.23%` CPU on 2× HD DDCI after data-plane hot-path
-and idle-wakeup/pacing optimizations).
+CC errors, `2.57%` vs `2.23%` CPU on 2× HD DDCI, and `18.5 MiB` peak live parity
+RSS vs `20.4 MiB` C++ / `2.78 MiB` idle on Enigma2).
 
 - Upstream baseline: `catalinii/minisatip` `28dfd78` (with selected upstream fixes
   ported: `#1555` EMM ownership, `#1556` JSON/PIN/MMI safety, `#1558` late-CW
@@ -36,7 +36,7 @@ and idle-wakeup/pacing optimizations).
 | DVBAPI / oscam | fake oscam only |
 | Multi-CAM | fake CAM only |
 | SAT>IP client, netceiver, unicable/JESS, hardware descrambler | unit tests only |
-| Enigma2 (armv7, demux mode 3, `-k`) | verified: 7-day soak (11.1 MiB flat RSS), FTA and `pids=all`; live CI routing and opt-in `--enigma-ddci` (`#1527`) untested (no CAM in that box) |
+| Enigma2 (armv7, demux mode 3, `-k`) | verified: 7-day soak (`2c7ccbd`) + `c82b9e9` (`2.78 MiB` idle RSS, `28.4 VCS/s`), FTA and `pids=all`; live CI routing and opt-in `--enigma-ddci` (`#1527`) untested (no CAM in that box) |
 
 Details are in [docs/hardware-matrix.md](docs/hardware-matrix.md) and
 [docs/benchmarks-m9.md](docs/benchmarks-m9.md).

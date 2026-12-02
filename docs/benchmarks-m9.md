@@ -3,7 +3,7 @@
 Measured on **2026-12-02** against the C++ reference baseline (`catalinii/minisatip`
 `v2.0.168~28dfd78`) on real DVB/DDCI hardware (the main box and the enigma2 box) and local
 static `musl` cross-builds (pre-optimization `2a71738` baseline, `ca186fd` hot-path pass,
-`f2eb487`, and `bb3e1d0` idle-wakeup + pacing pass).
+`f2eb487`, `bb3e1d0` idle-wakeup + pacing pass, and `c82b9e9` lazy-memory trim).
 
 ## 1. Binary Size Comparison (`PLAN.md` §2.5 `< 3 MB` target)
 
@@ -29,6 +29,8 @@ packet-processing crates (`ms-ts`, `ms-tuner`, `ms-ca-drivers`, `ms-net`) use pe
 | Rust `f2eb487` (`diag-log`) | `armv7-unknown-linux-musleabihf` (static) | **2,092,340 B (2.00 MiB)** | — | Includes `#1527` `--enigma-ddci` + M10 review fixes (`< 3 MB` pass) |
 | Rust `bb3e1d0` (`diag-log`) | `x86_64-unknown-linux-musl` (static-pie) | **2,397,560 B (2.29 MiB)** | — | Includes Phase 5 idle-wakeup + DVB pacing pass (`< 3 MB` pass) |
 | Rust `bb3e1d0` (`diag-log`) | `armv7-unknown-linux-musleabihf` (static) | **2,100,788 B (2.00 MiB)** | — | Includes Phase 5 idle-wakeup + DVB pacing pass (`< 3 MB` pass) |
+| Rust `c82b9e9` (`diag-log`) | `x86_64-unknown-linux-musl` (static-pie) | **2,397,560 B (2.29 MiB)** | — | Includes Phase 6 lazy-allocation memory trim (`< 3 MB` pass) |
+| Rust `c82b9e9` (`diag-log`) | `armv7-unknown-linux-musleabihf` (static) | **2,099,748 B (2.00 MiB)** | — | Includes Phase 6 lazy-allocation memory trim (`< 3 MB` pass) |
 | C++ `v2.0.168~28dfd78` (main box) | `x86_64-linux-gnu` (dynamic) | **649,104 B (634 KiB)** | 7,521,800 B (7.17 MiB) | Dynamically linked: `libcrypto.so.3`, `libsrt.so.1.5`, `libstdc++.so.6`, `libc.so.6`, `libz`, `libzstd`, `libm`, `libgcc_s` |
 | C++ `28dfd78` (harness build) | `x86_64-linux-gnu` (dynamic) | **680,048 B (664 KiB)** | 765,848 B (748 KiB) | Built with `scripts/build-cpp-reference.sh` |
 | C++ (enigma2 box) | `armv7-linux-gnu` (static) | — | 12,296,376 B (11.73 MiB) | Deployed unstripped static binary on Enigma2 box (`strip` absent on device) |
@@ -75,14 +77,34 @@ C++ additionally passed `-C 8` to force plain CI matching Rust's `DEV-151` defau
   heartbeat samples at 6.8 days uptime; 10–13 threads; 0–2 streams; zero RSS drift).
 
 ### Analysis of Memory & CPU Deltas
-1. **Memory (+21.8 MiB parity, +404 MiB with `--ddci-capture`):**
-   - Deployed main-box RSS (`~446 MiB`) is dominated by `--ddci-capture` (160 MiB IN + 160 MiB
-     OUT ring per CI device plus in-flight chunks; `docs/logging-setup.md`).
-   - Without `--ddci-capture`, Rust `VmRSS` drops to **42.2–42.8 MiB** (vs 20.4 MiB C++). The
-     +21.8–22.4 MiB difference reflects Rust's static `musl` lower `RssFile` (1.8–2.0 MiB vs
-     6.1 MiB shared libs) offset by higher `RssAnon` (40.4–40.8 MiB vs 14.2 MiB) from eager
-     per-adapter threads (`21` vs `11`), default `--log-ring 20000` in the `diag-log` binary,
-     per-adapter `TsBuf` + `DdciDevice` FIFO buffers, and `[PidCounters; 8192]` per descrambler.
+1. **Memory (`42.4 MiB` Phase 5 → `18.5 MiB` Phase 6 parity peak vs `20.4 MiB` C++):**
+   - Deployed main-box RSS (`~446 MiB` steady-state with active DDCI) is dominated by
+     `--ddci-capture` (160 MiB IN + 160 MiB OUT ring per CI device plus in-flight chunks;
+     `docs/logging-setup.md`).
+   - Prior to `c82b9e9`, parity-mode `VmRSS` was **42.2–42.8 MiB** (`40.4–40.8 MiB` `RssAnon`) vs
+     **20.4 MiB** C++ (`14.2 MiB` `RssAnon`), driven by eager 25,600-slot `PmtTables::pmts`
+     (`5.3 MiB`), boxed-absent `Scheduler::adapters` (`860 KiB`), eager per-adapter `Descrambler`
+     (`352 KiB × 10`), `TsBuf` (`368 KiB × 10`), `LinuxDvbTuner::read_buf` (`64 KiB × 8`), eager
+     `ddci::Fifo` on empty CI slots (`3.59 MiB`), a compiler-inlined `192 KiB` stack slot from
+     `Box::new([CcPid::default(); 8192])` in `DataPlane::run` (`208 KiB × 10`), and
+     `ms-net::Fifo::ensure_allocated` calling `Vec::resize(10 MiB, 0)` (`+10 MiB` faulted on the
+     first TCP `WouldBlock`).
+   - After the Phase 6 lazy-allocation pass (`c82b9e9`, Section 6 below):
+     - **Local 8-adapter idle (`x86_64` static `musl`):** `VmRSS` dropped **−80.3%** from
+       `12.56 MiB` → **`2.47 MiB`** (`RssAnon` `10.62 MiB` → **`0.53 MiB`**, **−95.0%**;
+       per-idle-adapter cost `594 KiB` → **`37 KiB`**, `16×` lower), **`4.2×` smaller than C++**
+       (`10.37 MiB` `VmRSS` / `4.30 MiB` `RssAnon`).
+     - **Main box live parity flags (`8` DVB-S2 tuners + `2` CI slots, CAM `state=2`):** `VmRSS`
+       started at **`7.62 MiB`** (`5.61 MiB` `RssAnon`), held **`15.17 MiB`** (`13.16 MiB`
+       `RssAnon`, `2.19%` CPU, `0` `ad_decerr`) over 180 s of 2× FTA across 3 exercised tuners,
+       and peaked at **`18.47 MiB`** (`16.42 MiB` `RssAnon` / `2.01 MiB` `RssFile`, `2.97%` CPU)
+       across **3 simultaneous live streams** (`2×` FTA + `1×` 6.83 Mbps HTTP HD DDCI; `265,401`
+       clear ES packets, `0` scrambled, `0` CC errors, `0` `ad_decerr`, `1.848 s` TTC) —
+       **−56.4%** vs `bb3e1d0` (`42.4 MiB`) and **below C++ `28dfd78` (`20.4 MiB`)**.
+     - **Enigma2 box (`armv7` static `musl`, `diag-log`, `--log-remote`, idle):** `VmRSS` dropped
+       **−61.9%** from `7.3 MiB` (`bb3e1d0`) → **`2.78 MiB`** (`2,848 KiB`), preserving
+       **`28.4 VCS/s`** total idle wakeups (`CA_poll` `1.0/s`, `main` `10.0/s`, `AD0`/`AD1`/accept
+       `1.0–1.3/s`).
 2. **CPU (16.09% baseline → 4.23% Phase 4 → 2.57% Phase 5 vs 2.23% C++):**
    - On baseline `aebb474`, a 5 s read-only user/kernel split confirmed the load was **~65–75%
      userspace** (`AD2` single stream: `1.80%` user / `1.00%` sys, `172.7 VCS/s`; `AD8`: `0.60%`
@@ -229,3 +251,37 @@ stripped static `musl` sizes `2.00–2.29 MiB`):
    half-buffer checks) and gated hot-loop `SystemTime::now()`, `input_health`, `latest_stats`, and
    `sync_bandwidth()` updates, eliminating `futex`/`poll` ping-pong (`do_sys_poll` `155/300 → 0/300`
    samples on active `AD1`).
+
+---
+
+## 6. Idle-Adapter & `WriteQueue` Memory Trim Summary (`c82b9e9`)
+
+Six targeted allocation fixes cut 8-adapter idle `RssAnon` by **−95.0%** (`10.62 → 0.53 MiB`),
+Enigma2 idle `VmRSS` by **−61.9%** (`7.3 → 2.78 MiB`), and live main-box parity peak `VmRSS` by
+**−56.4%** (`42.4 → 18.47 MiB` across 3 simultaneous streams with active DDCI + HTTP, below C++'s
+`20.4 MiB`), with `25/25` `ms-harness` parity and zero CPU regression:
+
+1. **Lazy `PmtTables::pmts` growth (`crates/ms-sched/src/pmt.rs`):** Start `pmts` empty and grow
+   on demand in `pmt_add` up to `MAX_PMT` (reusing freed slots first) instead of eagerly
+   allocating 25,600 `Pmt` slots (`~5.3 MiB`) at startup.
+2. **Boxed adapter & stream slot tables (`crates/ms-sched/src/lib.rs`,
+   `crates/ms-net/src/session.rs`):** Store `Vec<Option<Box<Adapter>>>` and
+   `Vec<Option<Box<Stream>>>` so unoccupied slots cost one pointer (`~0.85 MiB` saved).
+3. **Lazy per-adapter & DDCI buffers (`crates/ms-ca-drivers/src/descramble/pipeline.rs`,
+   `crates/ms-tuner/src/tuner.rs`, `crates/ms-tuner/src/linux_dvb/backend.rs`,
+   `crates/ms-net/src/dataplane.rs`, `crates/ms-ca-drivers/src/ddci/`):** Allocate `Descrambler`
+   `pid_pmt`/`pids` (`352 KiB`/adapter), `TsBuf` (`368 KiB`), `LinuxDvbTuner::{read_buf, partial}`
+   (`64 KiB`), and `ddci::Fifo` (`3.59 MiB`) lazily on first use; release `TsBuf`, Linux DVB read
+   buffers, and idle DDCI FIFOs on `standby` / empty `reset_output_fifo`.
+4. **Demand-paged `WriteQueue` FIFO with drain rewind (`crates/ms-net/src/fifo.rs`,
+   `crates/ms-net/src/writeq.rs`):** Replace `Vec::resize(capacity, 0)` (which `memset`-faulted
+   all `10 MiB` on the first TCP `WouldBlock`) with `alloc_zeroed` `vec![0; capacity]`, and call
+   `Fifo::reset_if_empty()` on empty drain to rewind cursors to offset `0` and release bursts
+   exceeding `256 KiB`.
+5. **Cold out-of-line 8192-entry heap helpers (`crates/ms-net/src/dataplane.rs`,
+   `crates/ms-ca-drivers/src/descramble/pipeline.rs`, `crates/ms-ca-drivers/src/ddci/mod.rs`):**
+   Move `Box::new([...; 8192])` array literals into `#[cold] #[inline(never)]` heap helpers,
+   eliminating a `192 KiB` stack slot on entry to `DataPlane::run` (`208 KiB → 12 KiB` per idle
+   `AD*` thread).
+6. **Manifest hygiene (`crates/ms-srt/Cargo.toml`):** Dropped unused `ms-log` and gated `libc`
+   behind feature `srt` (`srt = ["dep:libc"]`), eliminating the last workspace manifest warnings.
