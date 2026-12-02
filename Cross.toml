@@ -3,3 +3,9 @@ passthrough = [
     "SOURCE_DATE_EPOCH",
     "CARGO_TARGET_MIPSEL_UNKNOWN_LINUX_MUSL_RUSTFLAGS",
 ]
+
+# Tier-3 mipsel musl ships libgcc_eh.a instead of Rust's self-contained libunwind.a.
+[target.mipsel-unknown-linux-musl]
+pre-build = [
+    'd="$(dirname "$(mipsel-linux-muslsf-gcc -print-file-name=libgcc.a)")" && if [ -f "$d/libgcc_eh.a" ]; then printf "GROUP(-lgcc_eh -lgcc)\n" > "$d/libunwind.a"; else ln -sf libgcc.a "$d/libunwind.a"; fi',
+]
