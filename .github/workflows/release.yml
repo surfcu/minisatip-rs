@@ -189,7 +189,7 @@ jobs:
       - name: Build static musl binary (tier-3 nightly + build-std)
         if: ${{ steps.gate.outputs.run == 'true' && matrix.build_std }}
         env:
-          CARGO_TARGET_MIPSEL_UNKNOWN_LINUX_MUSL_RUSTFLAGS: "-C target-feature=+crt-static -C relocation-model=static"
+          CARGO_TARGET_MIPSEL_UNKNOWN_LINUX_MUSL_RUSTFLAGS: "-C target-feature=+crt-static -C link-self-contained=no -C relocation-model=static"
         run: >-
           cross +nightly build -Zbuild-std=std,panic_abort
           --release -p minisatip --target "${{ matrix.target }}"
