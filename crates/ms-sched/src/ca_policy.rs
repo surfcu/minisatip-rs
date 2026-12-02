@@ -130,6 +130,11 @@ impl<S, C> PolicySink<S, C> {
         &self.inner
     }
 
+    #[cfg(test)]
+    pub fn inner_mut(&mut self) -> &mut S {
+        &mut self.inner
+    }
+
     pub fn pending_len(&self) -> usize {
         self.pending.len()
     }
@@ -225,11 +230,10 @@ impl<S: CaSink, C: PolicyClock> CaSink for PolicySink<S, C> {
         }
         let now = self.clock.now_ms();
         if let Some(held) = self.pending.remove(&service.pmt_id) {
-            if same_service_identity(&held.service, service) {
-                if !update
-                    && held.service.generation == service.generation
-                    && same_service_body(&held.service, service)
-                {
+            if same_service_identity(&held.service, service)
+                && held.service.generation == service.generation
+            {
+                if !update && same_service_body(&held.service, service) {
                     ms_log::logm!(
                         "ca_policy: rescued lazy-leave PMT {} (ad {}, sid {}) without CAPMT churn",
                         service.pmt_id,
@@ -244,8 +248,16 @@ impl<S: CaSink, C: PolicyClock> CaSink for PolicySink<S, C> {
                     service.adapter,
                     service.sid
                 );
-                return self.inner.add_pmt(service, true);
+                let res = self.inner.add_pmt(service, true);
+                if res == TablesResult::Retry {
+                    // Keep the deferred leave tracked so a dropped retry cannot orphan the slot.
+                    self.pending.insert(service.pmt_id, held);
+                } else if res != TablesResult::Ok {
+                    let _ = self.real_del(&held.service, now);
+                }
+                return res;
             }
+            // Different identity or bumped generation: tear down old registration cleanly first.
             let _ = self.real_del(&held.service, now);
         }
 
@@ -438,7 +450,7 @@ mod tests {
     }
 
     #[test]
-    fn lazy_leave_rescues_identical_return_and_updates_new_generation() {
+    fn lazy_leave_rescues_same_generation_and_replaces_bumped_generation() {
         let clock = ManualPolicyClock::new(1000);
         let cfg = CaPolicyConfig {
             lazy_leave_ms: 5000,
@@ -459,13 +471,22 @@ mod tests {
         assert_eq!(policy.inner().adds, vec![(1, false)]);
         assert!(policy.inner().dels.is_empty());
 
-        // Same (pmt_id, adapter, sid, pmt_pid) with bumped generation: rescued as in-place update.
+        // Same generation with changed body: rescued as in-place update without del.
         assert_eq!(policy.del_pmt(&s1), TablesResult::Ok);
+        clock.advance(1000);
+        let mut s1_body2 = svc(1, 0, 100, 1);
+        s1_body2.pcr_pid = 0x201;
+        assert_eq!(policy.add_pmt(&s1_body2, false), TablesResult::Ok);
+        assert_eq!(policy.inner().adds, vec![(1, false), (1, true)]);
+        assert!(policy.inner().dels.is_empty());
+
+        // Bumped generation: flushes old registration first, then issues a fresh add.
+        assert_eq!(policy.del_pmt(&s1_body2), TablesResult::Ok);
         clock.advance(1000);
         let s1_gen2 = svc(1, 0, 100, 2);
         assert_eq!(policy.add_pmt(&s1_gen2, false), TablesResult::Ok);
-        assert_eq!(policy.inner().adds, vec![(1, false), (1, true)]);
-        assert!(policy.inner().dels.is_empty());
+        assert_eq!(policy.inner().dels, vec![1]);
+        assert_eq!(policy.inner().adds, vec![(1, false), (1, true), (1, false)]);
 
         // After hysteresis expires, tick flushes the leave.
         assert_eq!(policy.del_pmt(&s1_gen2), TablesResult::Ok);
@@ -473,6 +494,54 @@ mod tests {
         assert_eq!(policy.flush_expired(), 0);
         clock.advance(1);
         assert_eq!(policy.flush_expired(), 1);
+        assert_eq!(policy.inner().dels, vec![1, 1]);
+    }
+
+    #[test]
+    fn lazy_leave_failed_inplace_update_never_orphans_held_pmt() {
+        struct ScriptedSink {
+            next_add: TablesResult,
+            dels: Vec<usize>,
+        }
+        impl CaSink for ScriptedSink {
+            fn add_pmt(&mut self, _: &CaService, _: bool) -> TablesResult {
+                self.next_add
+            }
+            fn del_pmt(&mut self, service: &CaService) -> TablesResult {
+                self.dels.push(service.pmt_id);
+                TablesResult::Ok
+            }
+        }
+
+        let clock = ManualPolicyClock::new(0);
+        let cfg = CaPolicyConfig {
+            lazy_leave_ms: 5000,
+            rejoin_debounce_ms: 0,
+        };
+        let mut policy = PolicySink::with_clock(
+            ScriptedSink {
+                next_add: TablesResult::Ok,
+                dels: Vec::new(),
+            },
+            cfg,
+            clock.clone(),
+        );
+        let s1 = svc(1, 0, 100, 1);
+        assert_eq!(policy.add_pmt(&s1, false), TablesResult::Ok);
+        assert_eq!(policy.del_pmt(&s1), TablesResult::Ok);
+
+        // Retry on in-place update keeps held entry pending so expiry still flushes it.
+        policy.inner_mut().next_add = TablesResult::Retry;
+        let mut changed = svc(1, 0, 100, 1);
+        changed.pcr_pid = 0x202;
+        assert_eq!(policy.add_pmt(&changed, false), TablesResult::Retry);
+        assert_eq!(policy.pending_len(), 1);
+        assert!(policy.inner().dels.is_empty());
+
+        // NoRetry on in-place update flushes the held entry immediately.
+        policy.inner_mut().next_add = TablesResult::NoRetry;
+        assert_eq!(policy.add_pmt(&changed, false), TablesResult::NoRetry);
+        assert_eq!(policy.pending_len(), 0);
         assert_eq!(policy.inner().dels, vec![1]);
     }
 

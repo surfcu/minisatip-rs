@@ -552,3 +552,32 @@ fn poll_rtcp_caps_drain_per_tick() {
     );
     assert!(!output.poll_rtcp(), "socket is now empty");
 }
+
+#[cfg(target_os = "linux")]
+#[test]
+fn udp_non_wouldblock_error_counts_dropped_bytes() {
+    use ms_net::rtp::{Batch, Segment};
+
+    let (rx_rtp, _rx_rtcp) = udp_pair();
+    let mut output = udp_output(rx_rtp.local_addr().unwrap(), 7);
+    let mut buf = vec![0u8; 188 + 70_000];
+    buf[0] = 0x47;
+    let batch = Batch {
+        headers: vec![0u8; 24],
+        segments: vec![
+            Segment::Header { start: 0, len: 12 },
+            Segment::Data { start: 0, len: 188 },
+            Segment::Header { start: 12, len: 12 },
+            Segment::Data {
+                start: 188,
+                len: 70_000,
+            },
+        ],
+    };
+    let sent = output.flush_stream(&batch, &buf, 10).unwrap();
+    assert_eq!(sent, 200, "first datagram sent before EMSGSIZE on second");
+    assert!(!output.forced_close());
+    let stats = output.stats();
+    assert_eq!(stats.failed_writes, 1);
+    assert_eq!(stats.overflow, 70_012);
+}

@@ -1072,20 +1072,12 @@ impl Worker {
 
     /// `set_input_ci` (ca.cpp:1141): the CI reads from the adapter's tuner.
     fn set_input_ci(&mut self, ci: usize, adapter: i32) {
-        let value = [b'A'.wrapping_add(adapter as u8)];
-        let s = std::str::from_utf8(&value).unwrap_or("A");
-        let _ = self.set_ci_input_str(ci, s);
-    }
-
-    /// `set_ci_input_str` (ca.cpp:1158): writes an arbitrary tsmux input string for CI `ci`.
-    fn set_ci_input_str(&mut self, ci: usize, val: &str) -> bool {
         let filename = format!("/proc/stb/tsmux/ci{ci}_input");
-        ms_log::log!("set_ci_input_str: {} -> {}", filename, val);
-        if self.opener.write_file(&filename, val.as_bytes()).is_err() {
-            ms_log::log!("set_ci_input_str open failed, {}", filename);
-            return false;
+        let value = [b'A'.wrapping_add(adapter as u8)];
+        ms_log::log!("set_input_ci: {} -> {}", filename, char::from(value[0]));
+        if self.opener.write_file(&filename, &value).is_err() {
+            ms_log::log!("set_input_ci open failed, {}", filename);
         }
-        true
     }
 
     /// `set_tuner_input` (ca.cpp:1155): the adapter reads through the CI, or

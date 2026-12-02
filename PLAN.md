@@ -566,6 +566,16 @@ Unvalidated rows must be called out in release notes.
     prime/`tsclk`/`PVR` routing/`video0` unpause, `EnigmaDdciReader` shared-demux PID filtering
     and idle→active `output_shed`). Verified with 9 new unit tests, full workspace tests, clippy
     (default + `diag-log`), musl cross-checks (`x86_64`/`armv7`/`aarch64`), and 25/25 `ms-harness`.
+  - M10 code review pass (`ea4b02a..c1a8679`, `PASS WITH FIXES` — 0 CRITICAL / 0 HIGH; 3 MEDIUM +
+    4 LOW fixed with regression tests): carried non-188-aligned tail bytes across
+    `LinuxLoopbackDemux::read_ts` reads (`enigma_ddci.rs`), documented `AdapterKind::Ci -> CaMode::Ddci`
+    precedence under `--enigma-ddci` (`DEV-306`), restricted `PolicySink` in-place lazy-leave rescue
+    to same-generation PMTs with guaranteed cleanup on failed update (`ca_policy.rs`, `DEV-305`),
+    restored exact `set_input_ci:` log formatting (`dvbca.rs`), added `100 µs -> 2 ms` `EAGAIN`
+    backoff in `write_chunk_loopback` (`ddci.rs`), added `FREEZE_BUSY` guard to `ci_freeze`
+    (`enigma_ddci.rs`), and counted unsent datagrams in `udp_dropped` on non-`WouldBlock` `sendmmsg`
+    errors (`output.rs`). Re-verified with `fmt`, `clippy` (default + `diag-log`), workspace tests,
+    `musl` cross-checks, and 25/25 `ms-harness`.
 - **Prior session (2026-11-23/24, pre-soak M10 batch):** merged to `main` (`2c7ccbd`) and deployed:
   - `V-01`–`V-14` Rust port fixes (mipsel `CA_RESET`/`CA_GET_SLOT_INFO` ioctls, SRT lock order,
     non-destructive PMT parse order, `-e`-disabled slot preservation, bounded `satipc` RTSP/TCP
@@ -724,8 +734,7 @@ Unvalidated rows must be called out in release notes.
   path already matched C++); CI checks it without linking. Netceiver is parked
   (§3): the binary is built without it, so `-n` is unknown as in C++.
 - **Next:**
-  - Merge the verified local M9/M10 branch stack onto `main` (cleaning historical private strings
-    from `06d7908` before any push).
+  - Push the verified, privacy-clean local `main` stack once ready; deploy post-review build when desired.
   - Second CI (adapter 9) once a CAM is in; test the enigma2 CI routing / `--enigma-ddci` once a
     CAM is in an enigma2 box.
 - **Blockers:** no SAT>IP server (M8 exit).

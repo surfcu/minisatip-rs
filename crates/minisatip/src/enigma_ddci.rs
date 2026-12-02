@@ -347,11 +347,45 @@ pub(crate) mod linux {
     use crate::ddci::{DdciHub, LoopbackPushConfig};
 
     static UNPAUSE_BUSY: AtomicBool = AtomicBool::new(false);
+    static FREEZE_BUSY: AtomicBool = AtomicBool::new(false);
+    const TS_PACKET_SIZE: usize = 188;
+
+    /// Clears a static busy flag on scope exit (including unwind).
+    struct FlagGuard(&'static AtomicBool);
+
+    impl Drop for FlagGuard {
+        fn drop(&mut self) {
+            self.0.store(false, Ordering::Release);
+        }
+    }
+
+    /// Pushes whole 188-byte TS packets into `buf`, carrying any partial tail in `partial`.
+    pub(super) fn push_aligned_stream(
+        partial: &mut Vec<u8>,
+        incoming: &[u8],
+        buf: &mut TsBuf,
+    ) -> usize {
+        if partial.is_empty() {
+            let used = buf.push_data(incoming);
+            let rem = &incoming[used..];
+            if !rem.is_empty() {
+                partial.extend_from_slice(rem);
+            }
+            return used;
+        }
+        partial.extend_from_slice(incoming);
+        let used = buf.push_data(partial);
+        if used > 0 {
+            partial.drain(..used);
+        }
+        used
+    }
 
     /// Real Linux shared-demux handle (`/dev/dvb/adapterN/demuxM`).
     pub(crate) struct LinuxLoopbackDemux {
         file: File,
         scratch: Vec<u8>,
+        partial: Vec<u8>,
     }
 
     impl LinuxLoopbackDemux {
@@ -359,6 +393,7 @@ pub(crate) mod linux {
             Self {
                 file,
                 scratch: Vec::new(),
+                partial: Vec::new(),
             }
         }
     }
@@ -381,7 +416,8 @@ pub(crate) mod linux {
         }
 
         fn drain_ready(&mut self, max_bytes: usize) -> usize {
-            let mut drained = 0usize;
+            let mut drained = self.partial.len();
+            self.partial.clear();
             let mut tmp = [0u8; 188 * 100];
             while drained < max_bytes {
                 if !matches!(
@@ -400,13 +436,30 @@ pub(crate) mod linux {
         }
 
         fn read_ts(&mut self, buf: &mut TsBuf) -> Result<usize, TunerError> {
+            let mut pushed = 0usize;
+            if self.partial.len() >= TS_PACKET_SIZE {
+                let used = buf.push_data(&self.partial);
+                if used > 0 {
+                    self.partial.drain(..used);
+                    pushed += used;
+                }
+                if buf.remaining_bytes() < TS_PACKET_SIZE {
+                    return Ok(pushed);
+                }
+            }
             let want = buf.remaining_bytes();
+            if want == 0 {
+                return Ok(pushed);
+            }
             if self.scratch.len() < want {
                 self.scratch.resize(want, 0);
             }
             match self.file.read(&mut self.scratch[..want]) {
-                Ok(n) => Ok(buf.push_data(&self.scratch[..n])),
-                Err(e) if e.kind() == io::ErrorKind::WouldBlock => Ok(0),
+                Ok(n) => {
+                    pushed += push_aligned_stream(&mut self.partial, &self.scratch[..n], buf);
+                    Ok(pushed)
+                }
+                Err(e) if e.kind() == io::ErrorKind::WouldBlock => Ok(pushed),
                 Err(e) => Err(TunerError::Io(e)),
             }
         }
@@ -425,6 +478,7 @@ pub(crate) mod linux {
         let spawned = std::thread::Builder::new()
             .name("ci_unpause".into())
             .spawn(move || {
+                let _unpause_guard = FlagGuard(&UNPAUSE_BUSY);
                 let resume = move || {
                     let vpath = format!("/dev/dvb/adapter{pa}/video0");
                     let Ok(file) = OpenOptions::new()
@@ -446,17 +500,24 @@ pub(crate) mod linux {
                     .custom_flags(libc::O_NONBLOCK | libc::O_CLOEXEC)
                     .open(&vpath)
                 {
-                    let _ = std::thread::Builder::new()
-                        .name("ci_freeze".into())
-                        .spawn(move || {
-                            let _ = ms_tuner::linux_dvb::video_freeze(vfile.as_raw_fd());
-                            drop(vfile);
-                            resume();
-                        });
+                    // Gate freeze separately so a blocking VIDEO_FREEZE cannot leak threads.
+                    if !FREEZE_BUSY.swap(true, Ordering::AcqRel) {
+                        let freeze =
+                            std::thread::Builder::new()
+                                .name("ci_freeze".into())
+                                .spawn(move || {
+                                    let _freeze_guard = FlagGuard(&FREEZE_BUSY);
+                                    let _ = ms_tuner::linux_dvb::video_freeze(vfile.as_raw_fd());
+                                    drop(vfile);
+                                    resume();
+                                });
+                        if freeze.is_err() {
+                            FREEZE_BUSY.store(false, Ordering::Release);
+                        }
+                    }
                     std::thread::sleep(Duration::from_millis(5));
                     resume();
                 }
-                UNPAUSE_BUSY.store(false, Ordering::Release);
             });
         if spawned.is_err() {
             UNPAUSE_BUSY.store(false, Ordering::Release);
@@ -1245,5 +1306,44 @@ mod tests {
         sink.del_pmt(&svc2);
         assert_eq!(sink.add_pmt(&svc1, false), TablesResult::Ok);
         assert_eq!(unpauses.load(Ordering::Relaxed), 2);
+    }
+
+    #[cfg(all(feature = "linux-dvb", target_os = "linux"))]
+    #[test]
+    fn push_aligned_stream_carries_partial_packet_across_unaligned_reads() {
+        let mut p1 = vec![0x11u8; 188];
+        p1[0] = 0x47;
+        let mut p2 = vec![0x22u8; 188];
+        p2[0] = 0x47;
+        let mut p3 = vec![0x33u8; 188];
+        p3[0] = 0x47;
+
+        let mut chunk1 = Vec::new();
+        chunk1.extend_from_slice(&p1);
+        chunk1.extend_from_slice(&p2[..50]);
+
+        let mut chunk2 = Vec::new();
+        chunk2.extend_from_slice(&p2[50..]);
+        chunk2.extend_from_slice(&p3);
+
+        let mut partial = Vec::new();
+        let mut buf = TsBuf::with_packets(4);
+        assert_eq!(
+            linux::push_aligned_stream(&mut partial, &chunk1, &mut buf),
+            188
+        );
+        assert_eq!(partial.len(), 50);
+        assert_eq!(buf.as_bytes(), &p1[..]);
+
+        buf.clear();
+        assert_eq!(
+            linux::push_aligned_stream(&mut partial, &chunk2, &mut buf),
+            376
+        );
+        assert!(partial.is_empty());
+        let mut expected = Vec::new();
+        expected.extend_from_slice(&p2);
+        expected.extend_from_slice(&p3);
+        assert_eq!(buf.as_bytes(), &expected[..]);
     }
 }

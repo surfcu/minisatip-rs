@@ -554,18 +554,18 @@ impl StreamOutput {
                         crate::sys::sendmmsg_udp(rtp.as_raw_fd(), &slices, &compact_ranges);
                     if let Some(error) = err {
                         self.failed_writes = self.failed_writes.wrapping_add(1);
-                        if error.kind() == io::ErrorKind::WouldBlock {
-                            // One sendmmsg per batch in C++ (socketworks.cpp:1280): drop remainder.
-                            for &dlen in &compact_lens[sent_msgs..] {
-                                self.udp_dropped += dlen as u64;
-                                count_udp_drop(rtp, self.stream_id, dlen);
-                            }
-                        } else if matches!(
+                        if matches!(
                             error.kind(),
                             io::ErrorKind::ConnectionRefused | io::ErrorKind::BrokenPipe
                         ) {
                             // socketworks.cpp:1334-1343: close the RTP stream.
                             self.forced_close = true;
+                        } else {
+                            // One sendmmsg per batch in C++ (socketworks.cpp:1280): drop remainder.
+                            for &dlen in &compact_lens[sent_msgs..] {
+                                self.udp_dropped += dlen as u64;
+                                count_udp_drop(rtp, self.stream_id, dlen);
+                            }
                         }
                     }
                     sent_bytes as i32

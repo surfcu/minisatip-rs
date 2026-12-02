@@ -36,6 +36,7 @@ pub(crate) const DDCI_KICK_STALL_MS: u64 = 1000;
 /// Minimum interval between consecutive loopback micro-kicks (#1527).
 pub(crate) const DDCI_KICK_MIN_MS: u64 = 500;
 const LOOPBACK_EAGAIN_WAIT: Duration = Duration::from_micros(100);
+const LOOPBACK_EAGAIN_MAX: Duration = Duration::from_millis(2);
 #[cfg(target_os = "linux")]
 const POLLOUT_SLICE_MS: i32 = 5;
 
@@ -573,19 +574,22 @@ fn write_chunk_loopback(
 ) {
     let total = buf.len();
     let mut sent = 0usize;
+    let mut backoff = LOOPBACK_EAGAIN_WAIT;
     while sent < total && !shared.is_closed() {
         let slice = &buf[sent..];
         let rb = ci.writev(&[slice]);
         if rb > 0 {
             sent = sent.saturating_add(rb as usize).min(total);
+            backoff = LOOPBACK_EAGAIN_WAIT;
             let mut q = shared.state.lock().unwrap_or_else(PoisonError::into_inner);
             q.last_push_write = Instant::now();
             continue;
         }
         let err = ci.last_errno();
         if rb < 0 && (err == libc::EAGAIN || err == libc::EWOULDBLOCK) {
-            // BCM playpump drivers ignore POLLOUT; retry after 100 us (#1527).
-            std::thread::sleep(LOOPBACK_EAGAIN_WAIT);
+            // BCM playpump drivers ignore POLLOUT; back off 100 us -> 2 ms while stalled.
+            std::thread::sleep(backoff);
+            backoff = (backoff * 2).min(LOOPBACK_EAGAIN_MAX);
             continue;
         }
         if rb < 0 && err == libc::EINTR {
@@ -2771,5 +2775,45 @@ mod growth_tests {
         }
         hub.flush_writers();
         assert!(*received_bytes.lock().unwrap() > 0);
+    }
+
+    #[test]
+    fn write_chunk_loopback_backs_off_on_eagain_and_resumes() {
+        struct EagainWriter {
+            eagains_left: usize,
+            calls: usize,
+            received: Vec<u8>,
+        }
+        impl CiWriter for EagainWriter {
+            fn writev(&mut self, iov: &[&[u8]]) -> isize {
+                self.calls += 1;
+                if self.eagains_left > 0 {
+                    self.eagains_left -= 1;
+                    return -1;
+                }
+                let slice = iov[0];
+                let take = slice.len().min(188);
+                self.received.extend_from_slice(&slice[..take]);
+                take as isize
+            }
+
+            fn last_errno(&self) -> i32 {
+                libc::EAGAIN
+            }
+        }
+
+        let shared = Arc::new(CiWriteShared::new());
+        let mut writer = EagainWriter {
+            eagains_left: 6,
+            calls: 0,
+            received: Vec::new(),
+        };
+        let payload = vec![0x47u8; 2 * 188];
+        let t0 = Instant::now();
+        write_chunk_loopback(&mut writer, 1, &payload, &shared);
+        // 100 + 200 + 400 + 800 + 1600 + 2000 us = 5.1 ms minimum backoff.
+        assert!(t0.elapsed() >= Duration::from_millis(4));
+        assert_eq!(writer.calls, 8);
+        assert_eq!(writer.received, payload);
     }
 }
