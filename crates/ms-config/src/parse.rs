@@ -70,6 +70,8 @@ enum OptId {
     DeviceId,
     DemuxDev,
     Ci,
+    CiPlus,
+    CiPlusCerts,
     CiPlusRecovery,
     CamRecovery,
     CamRecoveryNoZapGuard,
@@ -502,6 +504,18 @@ const OPTIONS: &[OptSpec] = &[
         short: Some('C'),
         kind: ArgKind::Required,
         id: OptId::Ci,
+    },
+    OptSpec {
+        long: "ci-plus",
+        short: None,
+        kind: ArgKind::Required,
+        id: OptId::CiPlus,
+    },
+    OptSpec {
+        long: "ci-plus-certs",
+        short: None,
+        kind: ArgKind::Required,
+        id: OptId::CiPlusCerts,
     },
     OptSpec {
         long: "ci-plus-recovery",
@@ -1056,6 +1070,8 @@ impl Parser<'_> {
             OptId::DisablePmtScan => self.opts.pmt_scan = 1 - self.opts.pmt_scan,
             OptId::CaPin => self.parse_ca_pins(value),
             OptId::Ci => self.parse_force_ci(value),
+            OptId::CiPlus => self.parse_ci_plus_mode(value),
+            OptId::CiPlusCerts => self.parse_ci_plus_certs(value),
             OptId::CiPlusRecovery => {
                 self.opts.ci_plus_recovery = parse_int(value, 0).max(0);
             }
@@ -1763,6 +1779,66 @@ impl Parser<'_> {
         }
     }
 
+    fn parse_ci_plus_mode(&mut self, value: &str) {
+        let trimmed = value.trim();
+        match trimmed.to_ascii_lowercase().as_str() {
+            "auto" => {
+                self.opts.ci_plus_mode = CiPlusMode::Auto;
+                return;
+            }
+            "off" | "none" => {
+                self.opts.ci_plus_mode = CiPlusMode::Off;
+                ms_log::log!("Disabling CI+ on all adapters");
+                return;
+            }
+            _ => {}
+        }
+        let mut parsed = Vec::new();
+        for token in split_terms(trimmed, ',') {
+            let Some((start, end)) = parse_strict_adapter_range(token) else {
+                ms_log::log!(
+                    "Invalid --ci-plus value '{}', expected auto, off, or adapter list (e.g. 8 or 8-9)",
+                    value
+                );
+                return;
+            };
+            for adapter in range_bounds(start, end) {
+                let id = adapter as u8;
+                if !parsed.contains(&id) {
+                    parsed.push(id);
+                }
+            }
+        }
+        if parsed.is_empty() {
+            ms_log::log!(
+                "Invalid --ci-plus value '{}', expected auto, off, or adapter list (e.g. 8 or 8-9)",
+                value
+            );
+            return;
+        }
+        for &adapter in &parsed {
+            ms_log::log!("Allowing CI+ on CA {}", adapter);
+        }
+        match &mut self.opts.ci_plus_mode {
+            CiPlusMode::Slots(existing) => {
+                for adapter in parsed {
+                    if !existing.contains(&adapter) {
+                        existing.push(adapter);
+                    }
+                }
+            }
+            mode => *mode = CiPlusMode::Slots(parsed),
+        }
+    }
+
+    fn parse_ci_plus_certs(&mut self, value: &str) {
+        if value.is_empty() {
+            ms_log::log!("Not a valid path for --ci-plus-certs");
+            return;
+        }
+        self.opts.ci_plus_certs = Some(value.to_owned());
+    }
+
     fn parse_ca_channels(&mut self, value: &str) {
         for token in split_terms(value, ',') {
             let Some(colon) = token.find(':') else {
@@ -1939,6 +2015,20 @@ fn adapter_range(token: &str) -> (i32, i32) {
         None => {
             let value = parse_int(token, 0);
             (value, value)
+        }
+    }
+}
+
+fn parse_strict_adapter_range(token: &str) -> Option<(i32, i32)> {
+    match token.split_once('-') {
+        Some((a, b)) => {
+            let start = a.trim().parse::<i32>().ok()?;
+            let end = b.trim().parse::<i32>().ok()?;
+            (start >= 0 && start <= end && end < MAX_ADAPTERS as i32).then_some((start, end))
+        }
+        None => {
+            let value = token.trim().parse::<i32>().ok()?;
+            adapter_in_range(value).then_some((value, value))
         }
     }
 }

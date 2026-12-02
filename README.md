@@ -69,6 +69,13 @@ All M10 extensions below are disabled by default so the binary preserves C++
   - `--ca-balance slots|bw|pack` switches multi-CAM DDCI allocation from fewest
     channels (`slots`) to lowest smoothed CI input bitrate (`bw`) or same-adapter
     CAT/EMM packing (`pack`).
+- **Runtime CI+ control (`DEV-307`):**
+  - `--ci-plus auto|off|<slots>` (every build, default `auto` = C++ behaviour when
+    `root.pem` exists): `off`/`none` forces plain CI on every slot; `<slots>`
+    (e.g. `8`, `8,9`, `8-9`) allowlists CI+ only on those adapters. C++ `-C` / `--ci`
+    keeps highest precedence and always forces plain CI on its listed slots.
+  - `--ci-plus-certs <dir>` (every build, default `/etc/ssl/certs`) overrides the
+    directory used for `{root,customer,device}.pem` (`DEV-277`).
 - **Enigma2 4K DVR loopback MTD (`DEV-306`, upstream `#1527`):**
   - `--enigma-ddci` (active only with `-E` / Enigma2 detection) pairs frontend-less
     `adapter0/demuxN` + `dvrN` devices with `/dev/ci{0,1}` over a ~2 MB 188-aligned

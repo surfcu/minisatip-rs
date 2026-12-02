@@ -88,7 +88,26 @@ fn plain_ci_notice_is_logged_once_per_slot() {
     assert!(reg.get(2).expect("device allocated").force_ci);
 
     let notice = "CA 2: CI+ certificates found but CI+ is not supported, using plain CI";
-    let lines = lines.lock().unwrap();
-    let count = lines.iter().filter(|line| line.ends_with(notice)).count();
-    assert_eq!(count, 1, "{lines:#?}");
+    assert_eq!(
+        lines
+            .lock()
+            .unwrap()
+            .iter()
+            .filter(|line| line.ends_with(notice))
+            .count(),
+        1
+    );
+
+    // `--ci-plus off` stays silent even when root.pem exists.
+    reg.set_ci_plus_mode(ms_config::CiPlusMode::Off);
+    let _ = reg.init_dev(&AdapterInfo::dvb(3, 0, 3), &mut WithRootCert);
+    assert!(reg.get(3).expect("device allocated").force_ci);
+    assert!(
+        !lines
+            .lock()
+            .unwrap()
+            .iter()
+            .any(|line| line.contains("CA 3: CI+")),
+        "--ci-plus off must not emit CI+ unsupported notice"
+    );
 }

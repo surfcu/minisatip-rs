@@ -298,6 +298,29 @@ pub struct CaChannels {
     pub caids: Vec<u32>,
 }
 
+/// Runtime CI+ selection policy (`--ci-plus`).
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub enum CiPlusMode {
+    /// C++ default: allow CI+ whenever `{ci_plus_certs}/root.pem` exists unless `-C` disables it.
+    #[default]
+    Auto,
+    /// Disable CI+ on every slot (`--ci-plus off`).
+    Off,
+    /// Allow CI+ only on the listed adapters (`--ci-plus 8,9`), unless `-C` disables the slot.
+    Slots(Vec<u8>),
+}
+
+impl CiPlusMode {
+    /// Whether this runtime policy permits CI+ on `adapter` (before `-C` and cert checks).
+    pub fn allows_adapter(&self, adapter: usize) -> bool {
+        match self {
+            Self::Auto => true,
+            Self::Off => false,
+            Self::Slots(slots) => u8::try_from(adapter).is_ok_and(|id| slots.contains(&id)),
+        }
+    }
+}
+
 /// One `-A` mapping.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct AbsoluteSource {
@@ -529,6 +552,10 @@ pub struct Options {
     pub emulate_pids_all: bool,
     /// `-z` cache directory.
     pub cache_dir: String,
+    /// `--ci-plus`: runtime CI+ policy (`auto` [default], `off`, or allowed slot list).
+    pub ci_plus_mode: CiPlusMode,
+    /// `--ci-plus-certs`: custom directory for CI+ PEM certificates (`None` uses `/etc/ssl/certs`).
+    pub ci_plus_certs: Option<String>,
     /// `--ci-plus-recovery` seconds; 0 disables the key watchdog (CI+ builds only).
     pub ci_plus_recovery: i32,
     /// `--cam-recovery` seconds; 0 disables the scrambled-output watchdog (all builds).
@@ -678,6 +705,8 @@ impl Default for Options {
             pmt_scan: 1,
             emulate_pids_all: false,
             cache_dir: "/var/cache/minisatip".into(),
+            ci_plus_mode: CiPlusMode::Auto,
+            ci_plus_certs: None,
             ci_plus_recovery: 0,
             cam_recovery: 0,
             cam_recovery_no_zap_guard: false,

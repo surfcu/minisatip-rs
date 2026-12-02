@@ -4,7 +4,9 @@ use super::clock::Clock;
 use super::consts::*;
 use super::device::{ApduSink, CaDevice, CaMode, CaState, HostEvent, LinkMode, UnsolicitedMmi};
 use super::link::{AdapterInfo, AdapterKind, CaOpener};
+use ms_config::CiPlusMode;
 use std::collections::BTreeSet;
+use std::path::Path;
 use std::sync::Arc;
 
 /// `TABLES_RESULT_*` returned by `dvbca_init_dev`.
@@ -26,6 +28,10 @@ pub struct CaRegistry {
     /// `opts.cache_dir` for the CI+ authdata files.
     #[cfg_attr(not(feature = "ci-plus"), allow(dead_code))]
     cache_dir: String,
+    /// `--ci-plus`: runtime CI+ selection policy (`auto`, `off`, or allowed slot list).
+    ci_plus_mode: CiPlusMode,
+    /// `--ci-plus-certs`: optional override for the CI+ PEM certificate directory.
+    ci_plus_cert_dir: Option<String>,
     /// `--ci-plus-recovery` in ms, applied to every slot (0 disables it).
     ci_plus_recovery_ms: i64,
     /// `--cam-menu-unsolicited`, applied to every slot.
@@ -56,6 +62,8 @@ impl CaRegistry {
             enigma: false,
             has_ci: false,
             cache_dir: "/var/cache/minisatip".to_owned(),
+            ci_plus_mode: CiPlusMode::Auto,
+            ci_plus_cert_dir: None,
             ci_plus_recovery_ms: 0,
             unsolicited_mmi: UnsolicitedMmi::default(),
             snapshot_paths: Vec::new(),
@@ -93,6 +101,16 @@ impl CaRegistry {
     /// Sets the directory CI+ authdata is cached in (`opts.cache_dir`).
     pub fn set_cache_dir(&mut self, dir: &str) {
         self.cache_dir = dir.to_owned();
+    }
+
+    /// Sets the runtime CI+ selection policy (`--ci-plus`).
+    pub fn set_ci_plus_mode(&mut self, mode: CiPlusMode) {
+        self.ci_plus_mode = mode;
+    }
+
+    /// Overrides the CI+ PEM certificate directory (`--ci-plus-certs`).
+    pub fn set_ci_plus_cert_dir(&mut self, dir: Option<String>) {
+        self.ci_plus_cert_dir = dir;
     }
 
     /// Sets `--ci-plus-recovery` for every slot, existing or allocated later.
@@ -302,12 +320,21 @@ impl CaRegistry {
         };
         link.flush_input();
         let is_enigma = mode.is_enigma();
+        let ci_plus_allowed = self.ci_plus_mode.allows_adapter(i);
+        let ci_plus_explicit_slots = matches!(self.ci_plus_mode, CiPlusMode::Slots(_));
+        #[cfg(feature = "ci-plus")]
+        let has_custom_cert_dir = self.ci_plus_cert_dir.is_some();
+        let has_root_cert = match self.ci_plus_cert_dir.as_deref() {
+            Some(dir) => Path::new(dir).join("root.pem").exists(),
+            None => opener.has_ciplus_root_cert(),
+        };
         #[cfg(feature = "ci-plus")]
         let cache_dir = self.cache_dir.clone();
         #[cfg(feature = "ci-plus")]
-        let cert_dir = opener.ciplus_cert_dir();
-        #[cfg(feature = "ci-plus")]
-        let has_root_cert = opener.has_ciplus_root_cert();
+        let cert_dir = self
+            .ci_plus_cert_dir
+            .clone()
+            .unwrap_or_else(|| opener.ciplus_cert_dir());
         let c = self.device(i);
         c.set_link(Some(link));
         c.id = i;
@@ -329,13 +356,21 @@ impl CaRegistry {
         c.key = [[0; 16]; 2];
         c.iv = [[0; 16]; 2];
         c.push_event(HostEvent::Opened);
+        if !ci_plus_allowed {
+            c.force_ci = true;
+        }
         #[cfg(not(feature = "ci-plus"))]
         {
             // DEV-151: CI+ is not built in, so every slot stays on plain CI.
             if !c.force_ci {
-                if opener.has_ciplus_root_cert() {
+                if has_root_cert {
                     ms_log::log!(
                         "CA {}: CI+ certificates found but CI+ is not supported, using plain CI",
+                        c.id
+                    );
+                } else if ci_plus_explicit_slots {
+                    ms_log::log!(
+                        "CA {}: CI+ requested by --ci-plus but CI+ is not supported, using plain CI",
                         c.id
                     );
                 }
@@ -346,6 +381,13 @@ impl CaRegistry {
         {
             // ca.cpp:3982-3985: no root certificate means plain CI.
             if !c.force_ci && !has_root_cert {
+                if ci_plus_explicit_slots || has_custom_cert_dir {
+                    ms_log::log!(
+                        "CA {}: {}/root.pem not found, using plain CI",
+                        c.id,
+                        cert_dir
+                    );
+                }
                 c.force_ci = true;
             }
             c.set_ciplus_paths(&cert_dir, &cache_dir);

@@ -577,6 +577,105 @@ fn registry_keeps_a_forced_slot_on_plain_ci() {
     );
 }
 
+#[test]
+fn registry_ci_plus_off_forces_plain_ci_even_with_root_cert() {
+    let cache = temp_dir("registry-off-cache");
+    let certs = temp_dir("registry-off-certs");
+    let (cam, mut registry) = registry_with(path_arg(&cache));
+    registry.set_ci_plus_mode(ms_config::CiPlusMode::Off);
+    let mut opener = CertOpener {
+        cam,
+        root_cert: true,
+        cert_dir: path_arg(&certs).to_owned(),
+    };
+    assert_eq!(
+        registry.init_dev(&AdapterInfo::dvb(0, 0, 0), &mut opener),
+        super::registry::InitResult::Ok
+    );
+    assert!(
+        registry.get(0).unwrap().force_ci,
+        "--ci-plus off must force plain CI even when root.pem exists"
+    );
+}
+
+#[test]
+fn registry_ci_plus_slots_allowlist_and_force_ci_precedence() {
+    let cache = temp_dir("registry-slots-cache");
+    let certs = temp_dir("registry-slots-certs");
+    let (cam, mut registry) = registry_with(path_arg(&cache));
+    registry.set_ci_plus_mode(ms_config::CiPlusMode::Slots(vec![0, 1]));
+    // `-C 0` must win over `--ci-plus 0,1`.
+    registry.device(0).force_ci = true;
+    let mut opener = CertOpener {
+        cam,
+        root_cert: true,
+        cert_dir: path_arg(&certs).to_owned(),
+    };
+    for id in [0, 1, 2] {
+        assert_eq!(
+            registry.init_dev(&AdapterInfo::dvb(id, id as u32, 0), &mut opener),
+            super::registry::InitResult::Ok
+        );
+    }
+    assert!(
+        registry.get(0).unwrap().force_ci,
+        "-C 0 overrides --ci-plus 0,1"
+    );
+    assert!(
+        !registry.get(1).unwrap().force_ci,
+        "slot 1 is allowed by --ci-plus 0,1"
+    );
+    assert!(
+        registry.get(2).unwrap().force_ci,
+        "slot 2 is outside --ci-plus 0,1"
+    );
+}
+
+#[test]
+fn registry_ci_plus_cert_dir_override_controls_root_probe() {
+    let cache = temp_dir("registry-certdir-cache");
+    let present = temp_dir("registry-certdir-present");
+    let empty = temp_dir("registry-certdir-empty");
+    std::fs::write(present.join("root.pem"), b"dummy").unwrap();
+
+    // Custom dir with root.pem enables CI+ even when the opener default has none.
+    let (cam, mut registry) = registry_with(path_arg(&cache));
+    registry.set_ci_plus_cert_dir(Some(path_arg(&present).to_owned()));
+    let mut opener = CertOpener {
+        cam,
+        root_cert: false,
+        cert_dir: path_arg(&empty).to_owned(),
+    };
+    assert_eq!(
+        registry.init_dev(&AdapterInfo::dvb(0, 0, 0), &mut opener),
+        super::registry::InitResult::Ok
+    );
+    assert!(
+        !registry.get(0).unwrap().force_ci,
+        "--ci-plus-certs with root.pem enables CI+"
+    );
+
+    // Custom empty dir forces plain CI even when the opener default has root.pem.
+    let (cam2, mut reg2) = registry_with(path_arg(&cache));
+    reg2.set_ci_plus_cert_dir(Some(path_arg(&empty).to_owned()));
+    let mut opener2 = CertOpener {
+        cam: cam2,
+        root_cert: true,
+        cert_dir: path_arg(&present).to_owned(),
+    };
+    assert_eq!(
+        reg2.init_dev(&AdapterInfo::dvb(0, 0, 0), &mut opener2),
+        super::registry::InitResult::Ok
+    );
+    assert!(
+        reg2.get(0).unwrap().force_ci,
+        "--ci-plus-certs without root.pem forces plain CI"
+    );
+    std::fs::remove_dir_all(&present).ok();
+    std::fs::remove_dir_all(&empty).ok();
+    std::fs::remove_dir_all(&cache).ok();
+}
+
 /// A CI+ session that delivered its handshake key, then stops sending keys.
 fn wedged_rig(cc_resource: u32) -> Rig {
     let mut rig = setup([14, 16, 18, 8], cc_resource, true, |_| {});

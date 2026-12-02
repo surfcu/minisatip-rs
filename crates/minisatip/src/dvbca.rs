@@ -13,7 +13,7 @@ use ms_ca_drivers::en50221::device::{
     UnsolicitedMmi,
 };
 use ms_ca_drivers::en50221::{AdapterInfo, CaOpener, CaRegistry, Clock, InitResult, ServiceWindow};
-use ms_config::Options;
+use ms_config::{CiPlusMode, Options};
 use ms_net::dataplane::EventWake;
 use ms_net::web::CamMenuOp;
 
@@ -38,6 +38,10 @@ pub struct DvbcaSettings {
     enigma: bool,
     /// `opts.cache_dir` for the CI+ authdata files.
     cache_dir: String,
+    /// `--ci-plus`: runtime CI+ selection policy (`auto`, `off`, or slot allowlist).
+    ci_plus_mode: CiPlusMode,
+    /// `--ci-plus-certs`: custom CI+ PEM certificate directory (`None` uses `/etc/ssl/certs`).
+    ci_plus_certs: Option<String>,
     /// `--ci-plus-recovery` in ms; 0 disables the CI+ key watchdog.
     ci_plus_recovery_ms: i64,
     /// `--cam-recovery` in ms; 0 disables the scrambled-output watchdog.
@@ -72,6 +76,8 @@ impl Default for DvbcaSettings {
             channels: BTreeMap::new(),
             enigma: false,
             cache_dir: "/var/cache/minisatip".to_owned(),
+            ci_plus_mode: CiPlusMode::Auto,
+            ci_plus_certs: None,
             ci_plus_recovery_ms: 0,
             unsolicited_mmi: UnsolicitedMmi::default(),
             menu_snapshot: Vec::new(),
@@ -107,6 +113,8 @@ impl DvbcaSettings {
         }
         settings.enigma = opts.enigma;
         settings.cache_dir = opts.cache_dir.clone();
+        settings.ci_plus_mode = opts.ci_plus_mode.clone();
+        settings.ci_plus_certs = opts.ci_plus_certs.clone();
         settings.ci_plus_recovery_ms = i64::from(opts.ci_plus_recovery).max(0) * 1000;
         settings.menu_snapshot = opts.cam_menu_snapshot.clone();
         settings.unsolicited_mmi = match opts.cam_menu_unsolicited.as_str() {
@@ -803,6 +811,8 @@ impl Worker {
         let mut registry = CaRegistry::new(Arc::clone(&clock));
         registry.enigma = settings.enigma;
         registry.set_cache_dir(&settings.cache_dir);
+        registry.set_ci_plus_mode(settings.ci_plus_mode.clone());
+        registry.set_ci_plus_cert_dir(settings.ci_plus_certs.clone());
         registry.set_ci_plus_recovery_ms(settings.ci_plus_recovery_ms);
         registry.set_unsolicited_mmi(settings.unsolicited_mmi);
         registry.set_menu_snapshot(settings.menu_snapshot.clone());
@@ -4900,6 +4910,8 @@ mod option_tests {
             max_ca_pmt: 3,
             caids: vec![0x0B00, 0x1702],
         });
+        opts.ci_plus_mode = CiPlusMode::Slots(vec![8, 9]);
+        opts.ci_plus_certs = Some("/etc/minisatip/ciplus".to_owned());
         opts.ci_plus_recovery = 7;
         let settings = DvbcaSettings::from_options(&opts);
         assert_eq!(settings.pins.get(&1).map(String::as_str), Some("0000"));
@@ -4907,6 +4919,11 @@ mod option_tests {
         assert_eq!(settings.limits(1), (3, 2));
         assert_eq!(settings.limits(0), (DEFAULT_CA_PMT, 0));
         assert_eq!(settings.channels[&1].2, vec![0x0B00, 0x1702]);
+        assert_eq!(settings.ci_plus_mode, CiPlusMode::Slots(vec![8, 9]));
+        assert_eq!(
+            settings.ci_plus_certs.as_deref(),
+            Some("/etc/minisatip/ciplus")
+        );
         assert_eq!(settings.ci_plus_recovery_ms, 7000, "seconds become ms");
         assert!(!settings.cam_recovery_reset, "off by default");
         opts.cam_recovery_reset = true;

@@ -410,6 +410,10 @@ Each milestone lists exit criteria. Tick only when all criteria hold.
     thread before `remove_dir_all`), `diff.rs:40` (emit `@@` when `start == 0`),
     `ms-fakecam/src/host.rs:45` (`data.first().copied().unwrap_or(0)` in `tpdu`), and
     `ms-fakecam/src/ciplus.rs:656-658` (fallible `rand_fill`)
+- [x] Runtime CI+ control (`rs/ci-plus-runtime-control`, `DEV-307`): keep C++ `-C`/`--ci <slots>`
+  verbatim with highest precedence, expose long-only `--ci-plus-certs <dir>` (default
+  `/etc/ssl/certs`, wiring `DEV-277`), and add long-only `--ci-plus auto|off|<slots>` in every
+  build (strict range parser rejecting invalid tokens; defaults preserve 100% C++ behaviour)
 - [ ] Decide on upstream proposal vs separate project
 
 ## 8. Hardware matrix
@@ -477,6 +481,16 @@ Unvalidated rows must be called out in release notes.
 - Data-plane & idle-wakeup CPU optimization (`docs/benchmarks-m9.md` — completed in
   `rs/dataplane-cpu-opt` + `rs/idle-wakeup-cpu-opt`: reduced 2× HD DDCI CPU from 16.09% → 4.23%
   → 2.57% vs 2.23% C++ while keeping static `musl` binaries `2.00–2.29 MiB < 3 MB`)
+- Pure-Rust CI+ crypto replacement (post-M10 / spin-off — implement on spin-off, or after M10
+  if there is no spin-off): replace OpenSSL in
+  `crates/ms-ca-drivers/src/en50221/ciplus/{certs,crypto,ffi}.rs` (+ `test_pki.rs` /
+  `ms-fakecam`) with pure-Rust crypto (`x509-parser`, `rsa`, `sha1`, `sha2`, `getrandom`,
+  `zeroize` + existing pure-Rust `descramble/aes.rs`) to drop `ffi.rs` (`unsafe`), OpenSSL 3
+  `SECLEVEL=2` SHA-1 friction, GPL-2.0 linking friction, and the `ci-plus` / `ci-plus-vendored`
+  build split so one `< 2.6 MiB` stripped static `musl` binary ships across all 4 targets (incl.
+  `mipsel`) controlled purely at runtime (`-C` / `--ci-plus` / `--ci-plus-certs`). Validate
+  permissive ASN.1 cert-chain parsing against real-world CI+ CAM cert chains and live CAM
+  hardware before retiring OpenSSL
 - Prometheus metrics endpoint
 - Typed config file alongside CLI flags
 - JSON status API
