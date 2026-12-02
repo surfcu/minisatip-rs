@@ -10,10 +10,15 @@ pub struct Fifo {
     data: Vec<u8>,
     read_index: u64,
     write_index: u64,
+    /// Highest byte offset written into `data`, used to release large bursts when drained.
+    max_touched: usize,
     /// Creation site, logged by the C++ `SFIFO` diagnostics (`fifo.h:42`).
     origin_file: &'static str,
     origin_line: u32,
 }
+
+/// High-water bytes above which an emptied FIFO drops its backing back to the OS.
+const RELEASE_THRESHOLD: usize = 256 * 1024;
 
 impl Fifo {
     /// Creates an empty ring buffer that allocates its `size`-byte backing lazily on first use.
@@ -28,6 +33,7 @@ impl Fifo {
             data: Vec::new(),
             read_index: 0,
             write_index: 0,
+            max_touched: 0,
             origin_file: origin.file(),
             origin_line: origin.line(),
         }
@@ -35,7 +41,8 @@ impl Fifo {
 
     fn ensure_allocated(&mut self) {
         if self.data.is_empty() && self.capacity > 0 {
-            self.data.resize(self.capacity, 0);
+            // `vec![0; n]` uses alloc_zeroed so large buffers stay demand-paged until written.
+            self.data = vec![0; self.capacity];
         }
     }
 
@@ -58,6 +65,7 @@ impl Fifo {
     pub fn set_indices(&mut self, read_index: u64, write_index: u64) {
         if write_index > read_index {
             self.ensure_allocated();
+            self.max_touched = self.capacity;
         }
         self.read_index = read_index;
         self.write_index = write_index;
@@ -82,6 +90,7 @@ impl Fifo {
     /// Raw backing storage, for tests that seed bytes at an index directly.
     pub fn data_mut(&mut self) -> &mut [u8] {
         self.ensure_allocated();
+        self.max_touched = self.capacity;
         &mut self.data
     }
 
@@ -119,8 +128,10 @@ impl Fifo {
         let offset = (self.write_index % self.size() as u64) as usize;
         let first = src.len().min(self.size() - offset);
         self.data[offset..offset + first].copy_from_slice(&src[..first]);
+        self.max_touched = self.max_touched.max(offset + first);
         if src.len() > first {
             self.data[..src.len() - first].copy_from_slice(&src[first..]);
+            self.max_touched = self.max_touched.max(src.len() - first);
         }
         self.write_index = self.write_index.wrapping_add(src.len() as u64);
         src.len()
@@ -163,6 +174,19 @@ impl Fifo {
     pub fn skip(&mut self, len: u64) {
         if self.size() > 0 {
             self.read_index = self.read_index.wrapping_add(len);
+        }
+    }
+
+    /// Rewinds an empty FIFO to offset 0 and releases large burst allocations.
+    pub fn reset_if_empty(&mut self) {
+        if self.used() != 0 {
+            return;
+        }
+        self.read_index = 0;
+        self.write_index = 0;
+        if self.max_touched > RELEASE_THRESHOLD && !self.data.is_empty() {
+            self.data = Vec::new();
+            self.max_touched = 0;
         }
     }
 }
@@ -227,5 +251,28 @@ mod tests {
         assert_eq!(fifo.peek(10, 5), (&[][..], &[][..]));
         assert_eq!(fifo.peek(10, 8), (&[][..], &[][..]));
         assert_eq!(fifo.peek(10, 2), (&b"llo"[..], &[][..]));
+    }
+
+    #[test]
+    fn fifo_reset_if_empty_rewinds_and_releases_large_bursts() {
+        let mut fifo = Fifo::new(10 * 1024 * 1024);
+        // Small burst rewinds cursors to 0 while keeping the warm mapping.
+        assert_eq!(fifo.push(&[1u8; 4096]), 4096);
+        fifo.skip(4096);
+        fifo.reset_if_empty();
+        assert_eq!(fifo.read_index(), 0);
+        assert_eq!(fifo.write_index(), 0);
+        assert_eq!(fifo.data().len(), 10 * 1024 * 1024);
+
+        // Burst above RELEASE_THRESHOLD drops the backing once drained.
+        let burst = vec![2u8; RELEASE_THRESHOLD + 4096];
+        assert_eq!(fifo.push(&burst), burst.len());
+        fifo.reset_if_empty();
+        assert_eq!(fifo.used(), burst.len() as u64);
+        fifo.skip(burst.len() as u64);
+        fifo.reset_if_empty();
+        assert_eq!(fifo.read_index(), 0);
+        assert_eq!(fifo.write_index(), 0);
+        assert!(fifo.data().is_empty());
     }
 }

@@ -199,10 +199,18 @@ struct AdapterMapCache {
 }
 
 impl AdapterMapCache {
+    #[cold]
+    #[inline(never)]
     fn new() -> Self {
         Self {
-            ad_dd: Box::new([0u16; 8192]),
-            dd_ad: Box::new([0u16; 8192]),
+            ad_dd: vec![0u16; 8192]
+                .into_boxed_slice()
+                .try_into()
+                .expect("8192 pid slots"),
+            dd_ad: vec![0u16; 8192]
+                .into_boxed_slice()
+                .try_into()
+                .expect("8192 pid slots"),
             ecm_pids: [0u64; 128],
             classes: None,
             last_pairs: Vec::new(),
@@ -755,7 +763,11 @@ impl Ddci {
             .write_index
             .saturating_sub(min_ri)
             .min(d.fifo.capacity() as u64) as usize;
-        d.fifo.reset();
+        if d.channels == 0 {
+            d.fifo.release();
+        } else {
+            d.fifo.reset();
+        }
         d.read_index.fill(0);
         d.read_index_init.fill(false);
         left
@@ -2374,7 +2386,12 @@ impl Ddci {
                 emms_match = false;
             }
             if cache.classes.is_none() || !ecms_match || !emms_match {
-                let classes = cache.classes.get_or_insert_with(|| Box::new([0u8; 8192]));
+                let classes = cache.classes.get_or_insert_with(|| {
+                    vec![0u8; 8192]
+                        .into_boxed_slice()
+                        .try_into()
+                        .expect("8192 pid classes")
+                });
                 classes.fill(0);
                 for &pid in &cache.last_ecms {
                     classes[usize::from(pid)] = CLASS_ECM;

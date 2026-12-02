@@ -1209,3 +1209,22 @@ fn hardware_cam_path_without_send_cw_stays_silent() {
         "unkeyed path must not emit late-CW logs"
     );
 }
+
+#[test]
+fn descrambler_allocates_pid_tables_lazily() {
+    let mut d = Descrambler::new(CipherRegistry::software());
+    assert_eq!(d.allocated_tables(), (false, false));
+
+    d.set_adapter_pids(&[]);
+    let pkt = pes_packet(0x101, 0, false, 0);
+    d.count_packets(&pkt, false);
+    assert_eq!(d.adapter_decerr(), 0);
+    assert_eq!(d.pid_totals(), Vec::new());
+    assert_eq!(d.allocated_tables(), (false, false));
+
+    d.set_adapter_pids(&[(0x101, true, 0)]);
+    assert_eq!(d.allocated_tables(), (false, true));
+
+    d.add_service(0, &[0x101]);
+    assert_eq!(d.allocated_tables(), (true, true));
+}

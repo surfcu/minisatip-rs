@@ -258,6 +258,9 @@ impl WriteQueue {
             Ok(None) => 0,
             Ok(Some(written)) if written > 0 => {
                 self.fifo.skip(written as u64);
+                if self.fifo.used() == 0 {
+                    self.fifo.reset_if_empty();
+                }
                 let elapsed = start
                     .map(|start| i64::try_from(start.elapsed().as_millis()).unwrap_or(i64::MAX))
                     .unwrap_or(0);

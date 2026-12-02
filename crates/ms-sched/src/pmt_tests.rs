@@ -3253,3 +3253,20 @@ fn malformed_pmt_update_preserves_caids_claims_and_version() {
     assert_eq!(pmt.caids, caids_before);
     assert_eq!(sched.find_pid(0, 0x1D30).unwrap().pmt, pmt_id);
 }
+
+#[test]
+fn pmt_table_grows_lazily_and_reuses_freed_slots() {
+    let mut sched = Scheduler::new();
+    assert_eq!(sched.pmt.pmts.len(), 0);
+    assert!(sched.pmt_slot(0).is_none());
+
+    let first = sched.pmt_add(0, 100, 0x100);
+    let second = sched.pmt_add(0, 101, 0x101);
+    assert_eq!((first, second), (0, 1));
+    assert_eq!(sched.pmt.pmts.len(), 2);
+
+    sched.pmt_del(first);
+    let reused = sched.pmt_add(0, 102, 0x102);
+    assert_eq!(reused, first);
+    assert_eq!(sched.pmt.pmts.len(), 2);
+}

@@ -502,11 +502,11 @@ pub struct TsBuf {
 }
 
 impl TsBuf {
-    /// Creates a buffer rounded down to a whole number of packets.
+    /// Creates a buffer rounded down to a whole number of packets, allocated lazily.
     pub fn new(capacity_bytes: usize) -> Self {
         let capacity = capacity_bytes / TS_PACKET_SIZE * TS_PACKET_SIZE;
         Self {
-            data: Vec::with_capacity(capacity),
+            data: Vec::new(),
             capacity,
         }
     }
@@ -519,6 +519,18 @@ impl TsBuf {
     /// Drops buffered packets.
     pub fn clear(&mut self) {
         self.data.clear();
+    }
+
+    /// Releases the backing allocation when no packets are buffered.
+    pub fn release_if_empty(&mut self) {
+        if self.data.is_empty() && self.data.capacity() > 0 {
+            self.data = Vec::new();
+        }
+    }
+
+    /// Currently allocated backing capacity in bytes.
+    pub fn allocated_bytes(&self) -> usize {
+        self.data.capacity()
     }
 
     /// Drops the first `bytes` bytes, rounded down to whole packets.

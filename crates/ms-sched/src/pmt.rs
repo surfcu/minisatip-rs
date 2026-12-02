@@ -303,7 +303,7 @@ impl PmtTables {
     /// Creates empty PMT/filter tables.
     pub fn new() -> Self {
         Self {
-            pmts: (0..MAX_PMT).map(Pmt::new).collect(),
+            pmts: Vec::new(),
             filters: (0..MAX_FILTERS).map(Filter::new).collect(),
             ca: Vec::new(),
             emulate_pids_all: false,
@@ -371,7 +371,13 @@ impl Scheduler {
 
     /// Allocates a PMT slot (`pmt_add`).
     pub fn pmt_add(&mut self, adapter: i32, sid: i32, pmt_pid: i32) -> i32 {
-        let Some(slot) = self.pmt.pmts.iter().position(|pmt| !pmt.allocated) else {
+        let slot = if let Some(slot) = self.pmt.pmts.iter().position(|pmt| !pmt.allocated) {
+            slot
+        } else if self.pmt.pmts.len() < MAX_PMT {
+            let slot = self.pmt.pmts.len();
+            self.pmt.pmts.push(Pmt::new(slot));
+            slot
+        } else {
             ms_log::log_and_return!(-1, "PMT buffer is full, could not add new pmts");
         };
         let id = slot as i32;

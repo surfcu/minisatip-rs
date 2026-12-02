@@ -1,8 +1,9 @@
 //! Byte FIFO with one read index per reader (`SFIFO`, `fifo_push`, `fifo_pop_offset`).
 
-/// Ring buffer addressed by monotonic indices.
+/// Ring buffer addressed by monotonic indices, backed lazily on first push.
 #[derive(Clone, Debug)]
 pub struct Fifo {
+    capacity: usize,
     data: Vec<u8>,
     pub write_index: u64,
     /// `SFIFO::file`/`SFIFO::line`, reported by `fifo_pop_offset` (fifo.cpp:93).
@@ -17,7 +18,8 @@ impl Fifo {
     pub fn new(size: usize) -> Self {
         let origin = std::panic::Location::caller();
         Self {
-            data: vec![0; size],
+            capacity: size,
+            data: Vec::new(),
             write_index: 0,
             origin_file: origin.file(),
             origin_line: origin.line(),
@@ -25,12 +27,18 @@ impl Fifo {
     }
 
     pub fn capacity(&self) -> usize {
-        self.data.len()
+        self.capacity
     }
 
     /// Resets the write cursor (`fifo_reset`), discarding buffered output on tune shed.
     pub fn reset(&mut self) {
         self.write_index = 0;
+    }
+
+    /// Resets the write cursor and releases the backing buffer when idle.
+    pub fn release(&mut self) {
+        self.write_index = 0;
+        self.data = Vec::new();
     }
 
     /// The backing ring buffer (`d->fifo.data`), for the debug packet dumps.
@@ -40,9 +48,12 @@ impl Fifo {
 
     /// Appends, overwriting the oldest bytes when full (`fifo_push_force`).
     pub fn push(&mut self, src: &[u8]) -> usize {
-        let cap = self.data.len();
+        let cap = self.capacity;
         if cap == 0 || src.is_empty() {
             return 0;
+        }
+        if self.data.is_empty() {
+            self.data = vec![0; cap];
         }
         let total = src.len();
         // If src exceeds capacity, only the last `cap` bytes survive in the ring.
@@ -64,8 +75,8 @@ impl Fifo {
 
     /// Copies up to `dst.len()` bytes from `read_index`, advancing it.
     pub fn pop_offset(&self, dst: &mut [u8], read_index: &mut u64, adapter: i64) -> usize {
-        let cap = self.data.len();
-        if cap == 0 {
+        let cap = self.capacity;
+        if cap == 0 || self.data.is_empty() {
             return 0;
         }
         let cap_u64 = cap as u64;
@@ -139,5 +150,26 @@ mod tests {
         assert_eq!(fifo.pop_offset(&mut out2, &mut ri, 0), 16);
         assert_eq!(&out2[..], &(24u8..40).collect::<Vec<_>>()[..]);
         assert_eq!(ri, 62);
+    }
+
+    #[test]
+    fn fifo_allocates_lazily_and_releases_on_idle() {
+        let mut fifo = Fifo::new(1024);
+        assert_eq!(fifo.capacity(), 1024);
+        assert!(fifo.raw_data().is_empty());
+        let mut ri = 0;
+        let mut out = [0u8; 16];
+        assert_eq!(fifo.pop_offset(&mut out, &mut ri, 0), 0);
+        assert!(fifo.raw_data().is_empty());
+
+        assert_eq!(fifo.push(b"abcd"), 4);
+        assert_eq!(fifo.raw_data().len(), 1024);
+        assert_eq!(fifo.pop_offset(&mut out, &mut ri, 0), 4);
+        assert_eq!(&out[..4], b"abcd");
+
+        fifo.release();
+        assert_eq!(fifo.write_index, 0);
+        assert!(fifo.raw_data().is_empty());
+        assert_eq!(fifo.capacity(), 1024);
     }
 }

@@ -245,6 +245,15 @@ struct CcPid {
     tracked: bool,
 }
 
+#[cold]
+#[inline(never)]
+fn alloc_cc_entries() -> Box<[CcPid; 8192]> {
+    vec![CcPid::default(); 8192]
+        .into_boxed_slice()
+        .try_into()
+        .expect("8192 cc entries")
+}
+
 #[derive(Debug, Default, Clone, PartialEq, Eq)]
 pub struct ContinuityCounter {
     entries: Option<Box<[CcPid; 8192]>>,
@@ -319,9 +328,7 @@ impl ContinuityCounter {
             return None;
         }
         self.packets += 1;
-        let entries = self
-            .entries
-            .get_or_insert_with(|| Box::new([CcPid::default(); 8192]));
+        let entries = self.entries.get_or_insert_with(alloc_cc_entries);
         let slot = &mut entries[usize::from(pid)];
         if !slot.tracked {
             slot.tracked = true;
@@ -2029,6 +2036,8 @@ impl DataPlane {
 
     fn standby_if_idle(&mut self) {
         if self.outputs.is_empty() && !self.keep_reading {
+            self.buf.clear();
+            self.buf.release_if_empty();
             self.tuner.standby();
             let cc = self.continuity.errors();
             self.last_health_cc = cc;

@@ -237,7 +237,7 @@ pub type UdpBinder = Box<dyn FnMut(u16, &str, u16) -> io::Result<(UdpSocket, Udp
 
 /// Stream table plus adapter scheduler.
 pub struct SessionManager {
-    streams: Vec<Option<Stream>>,
+    streams: Vec<Option<Box<Stream>>>,
     /// Binds at SETUP like `decode_transport`; unset, no UDP sockets are opened.
     udp_binder: Option<UdpBinder>,
     /// RTP/RTCP sockets of each UDP stream (`sid->rsock`/`sid->rtcp`).
@@ -545,7 +545,7 @@ impl SessionManager {
     /// Live stream with `id`, or `None` when disabled.
     pub fn stream(&self, id: StreamId) -> Option<&Stream> {
         self.slot_index(id)
-            .and_then(|index| self.streams[index].as_ref())
+            .and_then(|index| self.streams[index].as_deref())
     }
 
     fn slot_index(&self, id: StreamId) -> Option<usize> {
@@ -575,14 +575,14 @@ impl SessionManager {
         self.next_session_id += 1;
         let timeout_ms = self.server_timeout_ms;
         let now_ms = self.clock.now_ms();
-        self.streams[index] = Some(Stream::new(
+        self.streams[index] = Some(Box::new(Stream::new(
             id,
             self.sock,
             session_id,
             self.start_rtp,
             timeout_ms,
             now_ms,
-        ));
+        )));
         Some(id)
     }
 

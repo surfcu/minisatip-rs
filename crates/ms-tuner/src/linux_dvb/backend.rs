@@ -179,9 +179,9 @@ impl<D: DvbDevice> LinuxDvbTuner<D> {
             next_status_ms: None,
             status_cnt: 0,
             status_refreshed: false,
-            partial: Vec::with_capacity(TS_PACKET_SIZE),
+            partial: Vec::new(),
             psi: Vec::new(),
-            read_buf: vec![0u8; 64 * 1024],
+            read_buf: Vec::new(),
             master_registry: None,
             wake_fd: None,
         }
@@ -731,6 +731,9 @@ impl<D: DvbDevice> Tuner for LinuxDvbTuner<D> {
 
     fn standby(&mut self) {
         self.state.sid_cnt = 0;
+        self.read_buf = Vec::new();
+        self.psi = Vec::new();
+        self.partial = Vec::new();
         let Some(registry) = &self.master_registry else {
             return;
         };
@@ -873,6 +876,9 @@ impl<D: DvbDevice> Tuner for LinuxDvbTuner<D> {
             }
         }
         while buf.remaining_bytes() >= TS_PACKET_SIZE && self.partial.len() < TS_PACKET_SIZE {
+            if self.read_buf.is_empty() {
+                self.read_buf = vec![0u8; 64 * 1024];
+            }
             match self.dev.read_stream(&mut self.read_buf) {
                 Ok(0) => break,
                 Ok(count) => {

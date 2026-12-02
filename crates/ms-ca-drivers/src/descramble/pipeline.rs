@@ -111,11 +111,29 @@ pub struct Descrambler {
     registry: CipherRegistry,
     slots: Vec<Option<CwSlot>>,
     services: HashMap<usize, Service>,
-    pid_pmt: Box<[u32; 8192]>,
+    pid_pmt: Option<Box<[u32; 8192]>>,
     order: Vec<usize>,
     dec_err: u64,
     clear_pkts: u64,
-    pids: Box<[PidCounters; 8192]>,
+    pids: Option<Box<[PidCounters; 8192]>>,
+}
+
+#[cold]
+#[inline(never)]
+fn alloc_pid_pmt() -> Box<[u32; 8192]> {
+    vec![NO_PMT; 8192]
+        .into_boxed_slice()
+        .try_into()
+        .expect("8192 pid slots")
+}
+
+#[cold]
+#[inline(never)]
+fn alloc_pid_counters() -> Box<[PidCounters; 8192]> {
+    vec![PidCounters::default(); 8192]
+        .into_boxed_slice()
+        .try_into()
+        .expect("8192 pid entries")
 }
 
 /// Header length up to the payload (`get_adaptation_len`).
@@ -277,23 +295,30 @@ impl Descrambler {
             registry,
             slots: Vec::new(),
             services: HashMap::new(),
-            pid_pmt: Box::new([NO_PMT; 8192]),
+            pid_pmt: None,
             order: Vec::new(),
             dec_err: 0,
             clear_pkts: 0,
-            pids: vec![PidCounters::default(); 8192]
-                .into_boxed_slice()
-                .try_into()
-                .expect("8192 pid entries"),
+            pids: None,
         }
+    }
+
+    /// Reports whether the lazy `(pid_pmt, pids)` lookup tables are allocated.
+    #[cfg(test)]
+    pub(crate) fn allocated_tables(&self) -> (bool, bool) {
+        (self.pid_pmt.is_some(), self.pids.is_some())
     }
 
     /// Mirrors the adapter pid table: a new pid starts at zero (slot init in
     /// update_pids), a changed claim clears `decrypted` (pmt.cpp:1264).
     pub fn set_adapter_pids(&mut self, table: &[AdapterPid]) {
+        if table.is_empty() && self.pids.is_none() {
+            return;
+        }
+        let pids = self.pids.get_or_insert_with(alloc_pid_counters);
         let mut seen = [false; 8192];
         for &(pid, active, claim) in table {
-            let Some(entry) = self.pids.get_mut(usize::from(pid)) else {
+            let Some(entry) = pids.get_mut(usize::from(pid)) else {
                 continue;
             };
             seen[usize::from(pid)] = true;
@@ -318,7 +343,7 @@ impl Descrambler {
             }
             entry.active = active;
         }
-        for (pid, entry) in self.pids.iter_mut().enumerate() {
+        for (pid, entry) in pids.iter_mut().enumerate() {
             if entry.tracked && !seen[pid] {
                 let scrambled_total = entry.scrambled_total;
                 let clear_total = entry.clear_total;
@@ -337,11 +362,14 @@ impl Descrambler {
         if pid_all_requested {
             return;
         }
+        let Some(pids) = self.pids.as_deref_mut() else {
+            return;
+        };
         for b in buf.as_chunks::<DVB_FRAME>().0 {
             if b[1] & 0x80 != 0 {
                 continue;
             }
-            let entry = &mut self.pids[usize::from(pid_of(b))];
+            let entry = &mut pids[usize::from(pid_of(b))];
             if entry.tracked {
                 entry.packets += 1;
             }
@@ -351,21 +379,27 @@ impl Descrambler {
     /// `get_adapter_decerrs` (adapter.cpp:2363): the dec errors of the first
     /// two active slots, which sort_pids orders by packets.
     pub fn adapter_decerr(&self) -> u64 {
-        let mut active: Vec<&PidCounters> =
-            self.pids.iter().filter(|p| p.tracked && p.active).collect();
+        let Some(pids) = self.pids.as_deref() else {
+            return 0;
+        };
+        let mut active: Vec<&PidCounters> = pids.iter().filter(|p| p.tracked && p.active).collect();
         active.sort_by_key(|p| std::cmp::Reverse(p.packets));
         active.iter().take(2).map(|p| p.dec_err).sum()
     }
 
     /// Counters of one pid, for tests and diagnostics.
     pub fn pid_counters(&self, pid: u16) -> PidCounters {
-        self.pids[usize::from(pid & 0x1FFF)]
+        self.pids
+            .as_deref()
+            .map_or_else(PidCounters::default, |pids| pids[usize::from(pid & 0x1FFF)])
     }
 
     /// Cumulative scrambled and clear packet totals of every counted pid.
     pub fn pid_totals(&self) -> Vec<(u16, u64, u64)> {
-        self.pids
-            .iter()
+        let Some(pids) = self.pids.as_deref() else {
+            return Vec::new();
+        };
+        pids.iter()
             .enumerate()
             .filter(|(_, p)| p.scrambled_total != 0 || p.clear_total != 0)
             .map(|(pid, p)| (pid as u16, p.scrambled_total, p.clear_total))
@@ -376,8 +410,11 @@ impl Descrambler {
     pub fn add_service(&mut self, pmt_id: usize, pids: &[u16]) {
         self.remove_service(pmt_id);
         let pids: Vec<u16> = pids.iter().copied().filter(|&p| p < 8192).collect();
-        for &pid in &pids {
-            self.pid_pmt[pid as usize] = pmt_id as u32;
+        if !pids.is_empty() {
+            let pid_pmt = self.pid_pmt.get_or_insert_with(alloc_pid_pmt);
+            for &pid in &pids {
+                pid_pmt[pid as usize] = pmt_id as u32;
+            }
         }
         self.services.insert(
             pmt_id,
@@ -432,14 +469,19 @@ impl Descrambler {
             self.add_service(pmt_id, pids);
             return;
         };
-        for &pid in &service.pids {
-            if self.pid_pmt[pid as usize] == pmt_id as u32 {
-                self.pid_pmt[pid as usize] = NO_PMT;
+        if let Some(pid_pmt) = self.pid_pmt.as_deref_mut() {
+            for &pid in &service.pids {
+                if pid_pmt[pid as usize] == pmt_id as u32 {
+                    pid_pmt[pid as usize] = NO_PMT;
+                }
             }
         }
         service.pids = pids.iter().copied().filter(|&p| p < 8192).collect();
-        for &pid in &service.pids {
-            self.pid_pmt[pid as usize] = pmt_id as u32;
+        if !service.pids.is_empty() {
+            let pid_pmt = self.pid_pmt.get_or_insert_with(alloc_pid_pmt);
+            for &pid in &service.pids {
+                pid_pmt[pid as usize] = pmt_id as u32;
+            }
         }
         let pids = service.pids.clone();
         for slot in self.slots.iter_mut().flatten() {
@@ -454,9 +496,11 @@ impl Descrambler {
         let Some(service) = self.services.remove(&pmt_id) else {
             return;
         };
-        for pid in service.pids {
-            if self.pid_pmt[pid as usize] == pmt_id as u32 {
-                self.pid_pmt[pid as usize] = NO_PMT;
+        if let Some(pid_pmt) = self.pid_pmt.as_deref_mut() {
+            for pid in service.pids {
+                if pid_pmt[pid as usize] == pmt_id as u32 {
+                    pid_pmt[pid as usize] = NO_PMT;
+                }
             }
         }
         for parity in 0..2 {
@@ -931,7 +975,7 @@ impl Descrambler {
     /// Decrypts every scrambled packet of a tracked service (`pmt_decrypt_stream`).
     /// Packets are batched per service and flushed on a parity change and at the end.
     pub fn decrypt_stream(&mut self, buf: &mut [u8], now: i64) {
-        if self.services.is_empty() {
+        if self.services.is_empty() || self.pid_pmt.is_none() {
             return;
         }
         let len = buf.len() / DVB_FRAME * DVB_FRAME;
@@ -943,7 +987,7 @@ impl Descrambler {
                 continue;
             }
             let pid = pid_of(b);
-            let pmt = self.pid_pmt[pid as usize];
+            let pmt = self.pid_pmt.as_deref().map_or(NO_PMT, |m| m[pid as usize]);
             if pmt == NO_PMT {
                 // `p ? p->pmt : -3`: `pid_pmt` keeps no entry for untracked
                 // pids, so the C++ default is what remains.
@@ -998,6 +1042,10 @@ impl Descrambler {
         mark_pids_all: bool,
     ) {
         let len = buf.len() / DVB_FRAME * DVB_FRAME;
+        if len == 0 || (mark_pids_all && (count_pids_all || self.pids.is_none())) {
+            return;
+        }
+        let pids = self.pids.get_or_insert_with(alloc_pid_counters);
         let debug_dmx = ms_log::debug_enabled(DEFAULT_LOG | ms_log::LOG_DMX);
         for (packet, b) in buf[..len]
             .as_chunks_mut::<DVB_FRAME>()
@@ -1006,7 +1054,7 @@ impl Descrambler {
             .enumerate()
         {
             let pid = pid_of(b);
-            let entry = &mut self.pids[usize::from(pid)];
+            let entry = &mut pids[usize::from(pid)];
             if !count_pids_all && b[1] & 0x80 == 0 && entry.tracked {
                 entry.packets += 1;
             }
@@ -1049,6 +1097,10 @@ impl Descrambler {
     /// Handles packets still scrambled after decrypting (`mark_pids_null`).
     pub fn mark_pids_null(&mut self, buf: &mut [u8], drop: DropEncrypted, pids_all: bool) {
         let len = buf.len() / DVB_FRAME * DVB_FRAME;
+        if len == 0 || pids_all {
+            return;
+        }
+        let pids = self.pids.get_or_insert_with(alloc_pid_counters);
         let debug_dmx = ms_log::debug_enabled(DEFAULT_LOG | ms_log::LOG_DMX);
         for (packet, b) in buf[..len]
             .as_chunks_mut::<DVB_FRAME>()
@@ -1057,10 +1109,10 @@ impl Descrambler {
             .enumerate()
         {
             let pid = pid_of(b);
-            if pid == 0x1FFF || pids_all {
+            if pid == 0x1FFF {
                 continue;
             }
-            let entry = &mut self.pids[usize::from(pid)];
+            let entry = &mut pids[usize::from(pid)];
             // Cumulative totals are counted for every pid, tracked or not.
             if b[3] & 0x80 == 0 {
                 entry.clear_total += 1;

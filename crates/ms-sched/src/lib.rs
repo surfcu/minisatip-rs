@@ -465,7 +465,7 @@ impl PidEntry {
 
 /// Adapter table and allocation policy.
 pub struct Scheduler {
-    adapters: Vec<Option<Adapter>>,
+    adapters: Vec<Option<Box<Adapter>>>,
     fe_map: [i16; FE_MAP_LEN],
     disabled: [bool; MAX_ADAPTERS],
     absolute_switch: bool,
@@ -510,7 +510,7 @@ impl Scheduler {
     /// Installs an adapter at `aid`.
     pub fn add_adapter(&mut self, aid: usize, config: AdapterConfig, tuner: Box<dyn AdapterTuner>) {
         if aid < MAX_ADAPTERS {
-            self.adapters[aid] = Some(Adapter::new(config, tuner));
+            self.adapters[aid] = Some(Box::new(Adapter::new(config, tuner)));
             self.bump_sync_version();
         }
     }
@@ -518,7 +518,7 @@ impl Scheduler {
     /// Removes the adapter at `aid` (`disable_satip_server`: `a[i]->type = 0`).
     pub fn remove_adapter(&mut self, aid: usize) -> Option<Adapter> {
         if aid < MAX_ADAPTERS {
-            let removed = self.adapters[aid].take();
+            let removed = self.adapters[aid].take().map(|adapter| *adapter);
             if removed.is_some() {
                 self.bump_sync_version();
             }
@@ -530,11 +530,11 @@ impl Scheduler {
 
     /// Adapter at `aid`, initialized or not.
     pub fn adapter(&self, aid: usize) -> Option<&Adapter> {
-        self.adapters.get(aid).and_then(Option::as_ref)
+        self.adapters.get(aid).and_then(Option::as_deref)
     }
 
     pub(crate) fn adapter_mut_inner(&mut self, aid: usize) -> Option<&mut Adapter> {
-        self.adapters.get_mut(aid).and_then(Option::as_mut)
+        self.adapters.get_mut(aid).and_then(Option::as_deref_mut)
     }
 
     /// Mutable adapter at `aid`.

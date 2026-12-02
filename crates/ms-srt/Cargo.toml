@@ -8,11 +8,10 @@ repository.workspace = true
 [features]
 default = []
 # Links libsrt and compiles the bindings; without it the crate is empty.
-srt = []
+srt = ["dep:libc"]
 
 [dependencies]
-ms-log = { path = "../ms-log" }
-libc = "0.2"
+libc = { version = "0.2", optional = true }
 
 [lints]
 workspace = true

@@ -253,3 +253,22 @@ fn ts_buf_with_vec_lends_room_up_to_the_capacity() {
     assert_eq!(buf.len(), 3 * TS_PACKET_SIZE);
     assert_eq!(buf.remaining_bytes(), TS_PACKET_SIZE);
 }
+
+#[test]
+fn ts_buf_allocates_lazily_and_releases_when_empty() {
+    let mut buf = TsBuf::with_packets(2000);
+    assert_eq!(buf.allocated_bytes(), 0);
+    assert_eq!(buf.capacity_packets(), 2000);
+    assert_eq!(buf.remaining_bytes(), 2000 * TS_PACKET_SIZE);
+
+    assert_eq!(buf.push_data(&[0x47; TS_PACKET_SIZE]), TS_PACKET_SIZE);
+    assert!(buf.allocated_bytes() >= TS_PACKET_SIZE);
+    // Non-empty buffer stays allocated.
+    buf.release_if_empty();
+    assert!(buf.allocated_bytes() >= TS_PACKET_SIZE);
+
+    buf.clear();
+    buf.release_if_empty();
+    assert_eq!(buf.allocated_bytes(), 0);
+    assert_eq!(buf.remaining_bytes(), 2000 * TS_PACKET_SIZE);
+}
