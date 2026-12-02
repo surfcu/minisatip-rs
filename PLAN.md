@@ -210,9 +210,9 @@ Each milestone lists exit criteria. Tick only when all criteria hold.
 - **Exit:** ported tests pass; satipc against at least one real SAT>IP server
 
 ### M9 — Parity hardening
-- [ ] All C++ tests ported and passing; full harness suite clean
+- [x] All C++ tests ported and passing; full harness suite clean (all 16 `28dfd78` C++ test suites ported, `test_utils.cpp` 9/12 per `DEV-282`; `#78` load-flaky tests fixed; 25/25 `ms-harness` scenarios incl. DVBAPI, CAPMT & DDCI `#36` clean against C++ `28dfd78`)
 - [x] Soak test on the box: 7 days as tvheadend backend, no regressions (passed 2026-11-24 to 2026-12-01 on `main` `2c7ccbd`; see "Soak")
-- [x] Memory/CPU/binary size comparison vs C++ documented (2026-12-02, `docs/benchmarks-m9.md`: static `musl` stripped sizes 1.59–1.94 MiB default / 1.67–2.04 MiB `diag-log` baseline, and 1.86–2.29 MiB with hot-crate `opt-level = 2` + Phase 5, vs 634 KiB dynamic C++; main-box 2× HD DDCI parity RSS 42.2–42.8 MiB vs 20.4 MiB C++ and CPU reduced from 16.09% → 4.23% (`ca186fd`) → **2.57%** (`−84.0%` / `6.26×`, `bb3e1d0`) vs 2.23% C++, with the enigma2 box flat at 11.1 MiB RSS / `28.8 VCS/s` idle)
+- [x] Memory/CPU/binary size comparison vs C++ documented (2026-12-02, `docs/benchmarks-m9.md`: static `musl` stripped sizes 1.59–1.94 MiB default / 1.67–2.04 MiB `diag-log` baseline, and 1.86–2.29 MiB with hot-crate `opt-level = 2` + Phase 5–6, vs 634 KiB dynamic C++; main-box 2× HD DDCI CPU reduced from 16.09% → 4.23% (`ca186fd`) → **2.57%** (`−84.0%` / `6.26×`, `bb3e1d0`) vs 2.23% C++, Phase 6 (`c82b9e9`) peak live parity RSS **18.5 MiB** vs 20.4 MiB C++, and the enigma2 box down to **2.78 MiB** idle RSS / `28.4 VCS/s`)
 - [x] Decrypt-error comparison vs C++ on the main box (`scripts/decerr.py`, `docs/logging-setup.md`, `docs/benchmarks-m9.md`): 0.000 steady-state `nonzero_share`, 0 scrambled packets after clear, and 0 CC errors across 1.34 M Rust ES packets vs 1.19 M C++ ES packets under matching 2× HD DDCI load
 - [x] `-k` (`emulate_pids_all`) and the enigma2 path: pids=all emulation (#45), demux
   modes 1-3 (#46), enigma2 detection, FBC and `DMX_SET_SOURCE` (#47), CI routing
@@ -420,15 +420,15 @@ Each milestone lists exit criteria. Tick only when all criteria hold.
 
 | Feature | Validated on | How |
 |---|---|---|
-| Linux DVB, 8 tuners | user's box | real: FTA/scrambled through tvheadend; 7-day M9 soak passed (`2c7ccbd`), now running `bb3e1d0` |
-| DDCI, 1 CAM | user's box | real: a CI+ CAM in plain-CI mode on a DuoFlex CI, `-c 8:**2`, 7-day soak + `DEV-304` idle-edge writer + `decerr.py` benchmark (`docs/benchmarks-m9.md`: 0 steady-state decrypt errors, 0 CC errors, 2.57% CPU on 2× HD DDCI vs 2.23% C++) |
+| Linux DVB, 8 tuners | user's box | real: FTA/scrambled through tvheadend; 7-day M9 soak passed (`2c7ccbd`), Phase 6 RSS `18.5 MiB` peak (`c82b9e9`) |
+| DDCI, 1 CAM | user's box | real: a CI+ CAM on a DuoFlex CI, `-c 8:**2`, 7-day soak + `DEV-304` idle-edge writer + `decerr.py` benchmark (`docs/benchmarks-m9.md`: 0 steady-state decrypt errors, 0 CC errors, 2.57% CPU on 2× HD DDCI vs 2.23% C++) |
 | CI+ CAM in CI-compatible mode | user's box | real: the same CI+ CAM on a DuoFlex CI |
 | Multi-CAM | — | fake CAM only (`--ca-balance` unit tests) |
 | DVBAPI / oscam | — | fake oscam only (scenarios 16–18); no oscam on the box |
 | Unicable/JESS | — | tests + external testers |
-| CI+ | user's box (once) + external testers | real (2026-10-24, `ci-plus-vendored`) + unit tests; experimental until broader external validation |
+| CI+ | user's box + external testers | real (2026-10-24 & 2026-12-02 24h test on `d54f459` `ci-plus-vendored` + `--ci-plus 8`) + unit tests; experimental until broader external validation |
 | SAT>IP client | TBD | unit tests + real server if available |
-| Enigma2 (armv7, demux mode 3, `-k`) | user's enigma2 box | real: 7-day soak (323/323 FTA streams, 11.1 MiB flat RSS), now running `bb3e1d0` (`28.8 VCS/s` idle, `7.3 MiB` RSS); live CI routing and opt-in `--enigma-ddci` (`#1527`, `DEV-306`) untested (no CAM in that box) |
+| Enigma2 (armv7, demux mode 3, `-k`) | user's enigma2 box | real: 7-day soak (323/323 FTA streams), now running `c82b9e9` (`2.78 MiB` idle RSS, `28.4 VCS/s`); live CI routing and opt-in `--enigma-ddci` (`#1527`, `DEV-306`) untested (no CAM in that box) |
 | Netceiver (parked), hw descrambler | — | tests only |
 
 Unvalidated rows must be called out in release notes.
@@ -499,14 +499,17 @@ Unvalidated rows must be called out in release notes.
 
 ## Status
 
-- **Current milestone:** M9 complete on user hardware (7-day soak + C++ comparison benchmarks +
-  25/25 harness parity); M10 improvements in progress (`DEV-303`–`DEV-306`, data-plane CPU
-  optimization) ahead of the upstream-vs-separate decision.
+- **Current milestone:** M9 complete (all exit criteria met: 16/16 C++ test suites ported, 25/25
+  differential harness parity, 7-day soak, C++ CPU/RSS/decerr benchmarks); M10 improvements done
+  (`DEV-303`–`DEV-307`, data-plane CPU & lazy-memory optimization) ahead of the
+  upstream-vs-separate decision.
 - **Deployed (2026-10-24, updated 2026-12-02):** minisatip-rs replaces the C++ build on both boxes.
-  - Both boxes are live-running `bb3e1d0` (`diag-log`): main box (`x86_64`, `2.29 MiB`, SHA-256
-    `61f2d4d4`, rollback `86a5dcb` / `f2eb487` / `f74d980` / `aebb474` / `2c7ccbd`) and enigma2 box
-    (`armv7`, `2.00 MiB`, SHA-256 `44ff23d8`, `-E`, no CAM, rollback `pre-bb3e1d0` / `pre-f2eb487` /
-    `pre-f74d980` / `pre-2c7ccbd`).
+  - Main box (`x86_64`): running `d54f459` (`ci-plus-vendored,diag-log`, `6.82 MiB`, SHA-256
+    `caa0b9ba`, `--ci-plus 8`) for a 24h CI+ test before switching to `--ci-plus off` (rollback
+    `c82b9e9` `2.29 MiB` / `bb3e1d0` / `86a5dcb` / `f2eb487` / `f74d980` / `aebb474` / `2c7ccbd`).
+  - Enigma2 box (`armv7`, `-E`, no CAM): running `c82b9e9` (`diag-log`, `2.00 MiB`, SHA-256
+    `feb12232`, `2.78 MiB` idle RSS, `28.4 VCS/s`; rollback `pre-c82b9e9` / `pre-bb3e1d0` /
+    `pre-f2eb487` / `pre-f74d980` / `pre-2c7ccbd`).
   - Logs from both boxes and tvheadend go to a central Loki/Grafana host.
 - **Last session (2026-12-01/02, post-soak audit, GPL 2.0 switch, `#36` Phase C, `#1558`, `DEV-303`–`DEV-306`, M9 benchmarks, data-plane CPU opt, `#1527`, M10 review):** merged & pushed to `origin/main` (`6580030..f2eb487`):
   - Audited and marked the M9 7-day standard-mix soak complete on `main` (`2c7ccbd`, 7.89 wall days

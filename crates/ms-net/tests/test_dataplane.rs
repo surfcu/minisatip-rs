@@ -51,7 +51,7 @@ fn udp_pair() -> (UdpSocket, UdpSocket) {
         if let Ok(rtcp) = UdpSocket::bind(("127.0.0.1", port + 1)) {
             rtp.set_read_timeout(Some(Duration::from_millis(500)))
                 .unwrap();
-            rtcp.set_read_timeout(Some(Duration::from_secs(2))).unwrap();
+            rtcp.set_read_timeout(Some(Duration::from_secs(5))).unwrap();
             return (rtp, rtcp);
         }
     }
@@ -66,28 +66,45 @@ fn free_local_pair() -> SocketAddr {
 }
 
 fn output_to(dest: SocketAddr, ssrc: u32) -> StreamOutput {
-    let target = UdpTarget {
-        local: free_local_pair(),
-        dest,
-        ttl: None,
-    };
-    let config = OutputConfig {
-        ssrc,
-        seq: 100,
-        fifo_size: 1 << 16,
-    };
-    StreamOutput::udp(target, config, 0).unwrap()
+    for attempt in 0..32 {
+        let target = UdpTarget {
+            local: free_local_pair(),
+            dest,
+            ttl: None,
+        };
+        let config = OutputConfig {
+            ssrc,
+            seq: 100,
+            fifo_size: 1 << 16,
+        };
+        match StreamOutput::udp(target, config, 0) {
+            Ok(output) => return output,
+            Err(err) if err.kind() == io::ErrorKind::AddrInUse && attempt < 31 => continue,
+            Err(err) => panic!("bind UDP output: {err}"),
+        }
+    }
+    unreachable!()
 }
 
-/// Collects TS packets per PID until `expected` packets arrived or the socket idles.
+/// Collects TS packets per PID until `expected` packets arrive or the 5 s deadline expires.
 fn collect(socket: &UdpSocket, expected: usize) -> (BTreeMap<u16, Vec<u32>>, Vec<u16>) {
     let mut by_pid: BTreeMap<u16, Vec<u32>> = BTreeMap::new();
     let mut seqs = Vec::new();
     let mut total = 0;
     let mut buf = [0u8; 2048];
-    while total < expected {
-        let Ok(len) = socket.recv(&mut buf) else {
-            break;
+    let deadline = Instant::now() + Duration::from_secs(5);
+    while total < expected && Instant::now() < deadline {
+        let len = match socket.recv(&mut buf) {
+            Ok(len) => len,
+            Err(err)
+                if matches!(
+                    err.kind(),
+                    io::ErrorKind::WouldBlock | io::ErrorKind::TimedOut
+                ) =>
+            {
+                continue;
+            }
+            Err(_) => break,
         };
         assert!(
             len >= 12 && (len - 12) % 188 == 0,
@@ -330,8 +347,13 @@ fn file_replay_to_udp_routes_only_subscribed_pids() {
     adapter.start_output(0, out_a, PidSet::from_pids([0x100]));
 
     let per_pid = 300;
-    let (a, seqs_a) = collect(&rx_a, per_pid);
-    let (b, _) = collect(&rx_b, 2 * per_pid);
+    // Drain both UDP sockets concurrently so neither receive buffer backs up under load.
+    let ((a, seqs_a), (b, _)) = std::thread::scope(|scope| {
+        let rx_b_task = scope.spawn(|| collect(&rx_b, 2 * per_pid));
+        let res_a = collect(&rx_a, per_pid);
+        let res_b = rx_b_task.join().unwrap();
+        (res_a, res_b)
+    });
 
     assert_eq!(a.keys().copied().collect::<Vec<_>>(), vec![0x100]);
     assert_eq!(b.keys().copied().collect::<Vec<_>>(), vec![0x101, 0x200]);

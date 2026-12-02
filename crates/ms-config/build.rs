@@ -41,6 +41,7 @@ fn main() {
 fn local_stamp(epoch: i64) -> (String, String) {
     // SAFETY: localtime_r only reads `seconds` and writes into the stack `tm`.
     unsafe {
+        #[allow(deprecated)]
         let seconds = epoch as libc::time_t;
         let mut tm: libc::tm = std::mem::zeroed();
         if libc::localtime_r(&seconds, &mut tm).is_null() {

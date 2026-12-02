@@ -443,6 +443,8 @@ pub fn dev_ip(dev: &str) -> Option<Ipv4Addr> {
 /// `(wday, mon, mday, hour, min, sec, year)` (minisatip.cpp:1155-1158).
 pub fn local_time_fields(time: SystemTime) -> Option<(i32, i32, i32, i32, i32, i32, i64)> {
     let seconds = time.duration_since(UNIX_EPOCH).ok()?.as_secs();
+    // libc::localtime_r requires libc::time_t (deprecated on musl, rust-lang/libc#1848).
+    #[allow(deprecated)]
     let stamp = libc::time_t::try_from(seconds).ok()?;
     // SAFETY: localtime_r writes into `tm` and returns it, or NULL on failure.
     let mut tm: libc::tm = unsafe { std::mem::zeroed() };
@@ -738,6 +740,7 @@ mod tests {
     fn local_time_fields_match_localtime_r() {
         let time = UNIX_EPOCH + Duration::from_secs(1_700_000_000);
         let fields = local_time_fields(time).expect("localtime_r succeeds");
+        #[allow(deprecated)]
         let stamp = 1_700_000_000 as libc::time_t;
         // SAFETY: localtime_r writes into caller-owned `tm` storage.
         let mut tm: libc::tm = unsafe { std::mem::zeroed() };

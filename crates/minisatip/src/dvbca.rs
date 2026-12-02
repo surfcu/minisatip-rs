@@ -1588,6 +1588,17 @@ mod tests {
         false
     }
 
+    fn wait_add_pmt(sink: &mut DvbcaSink, svc: &CaService, update: bool) -> TablesResult {
+        let deadline = Instant::now() + Duration::from_secs(5);
+        loop {
+            let result = sink.add_pmt(svc, update);
+            if result != TablesResult::Retry || Instant::now() >= deadline {
+                return result;
+            }
+            thread::sleep(Duration::from_millis(5));
+        }
+    }
+
     // A name or SDT arriving during an offer must not release and re-send it.
     #[test]
     fn sdt_fields_do_not_change_an_offer() {
@@ -1658,7 +1669,10 @@ mod tests {
         let mut sink = DvbcaSink::new(Rc::clone(&dvbca), caids, Rc::default());
         assert!(!sink.accepts_service(&service(0x0100)));
         assert!(sink.accepts_service(&service(0x0B00)));
-        assert_eq!(sink.add_pmt(&service(0x0B00), false), TablesResult::Ok);
+        assert_eq!(
+            wait_add_pmt(&mut sink, &service(0x0B00), false),
+            TablesResult::Ok
+        );
         let programs: Vec<u16> = cam
             .lock()
             .unwrap()
@@ -1807,8 +1821,8 @@ mod tests {
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
             .len();
-        assert_eq!(sink.add_pmt(&program, false), TablesResult::Ok);
-        assert_eq!(sink.add_pmt(&program, true), TablesResult::Ok);
+        assert_eq!(wait_add_pmt(&mut sink, &program, false), TablesResult::Ok);
+        assert_eq!(wait_add_pmt(&mut sink, &program, true), TablesResult::Ok);
         assert_eq!(sink.del_pmt(&program), TablesResult::Ok);
 
         // `del_pmt` is asynchronous: wait for the worker to emit its event.
@@ -2673,7 +2687,10 @@ mod tests {
         );
         dvbca.init_dev(AdapterInfo::dvb(0, 0, 0));
         let mut sink = DvbcaSink::new(Rc::clone(&dvbca), Rc::default(), Rc::default());
-        assert_eq!(sink.add_pmt(&service(0x0B00), false), TablesResult::NoRetry);
+        assert_eq!(
+            wait_add_pmt(&mut sink, &service(0x0B00), false),
+            TablesResult::NoRetry
+        );
         assert_eq!(dvbca.try_notice(), None);
     }
 

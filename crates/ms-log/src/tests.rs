@@ -319,14 +319,36 @@ fn strerror_keeps_display_text_without_an_os_code() {
     assert_eq!(strerror(&error), "boom");
 }
 
-// minisatip.cpp:288-297 and logging.h:27-45.
+// Ported from tests/test_minisatip.cpp:59-94 (minisatip.cpp:288-297, logging.h:27-45).
 #[test]
 fn module_masks_match_the_cpp_names() {
-    assert_eq!(module_mask("general"), LOG_GENERAL);
-    assert_eq!(module_mask("pmt"), LOG_PMT);
-    assert_eq!(module_mask("ca"), LOG_DVBCA);
-    assert_eq!(module_mask("ddci"), LOG_DDCI);
-    assert_eq!(module_mask("all"), ALL_LOG_MODULES);
+    let modules = [
+        ("general", LOG_GENERAL),
+        ("http", LOG_HTTP),
+        ("socketworks", LOG_SOCKETWORKS),
+        ("stream", LOG_STREAM),
+        ("adapter", LOG_ADAPTER),
+        ("satipc", LOG_SATIPC),
+        ("pmt", LOG_PMT),
+        ("tables", LOG_TABLES),
+        ("dvbapi", LOG_DVBAPI),
+        ("lock", LOG_LOCK),
+        ("netceiver", LOG_NETCEIVER),
+        ("ca", LOG_DVBCA),
+        ("socket", LOG_SOCKET),
+        ("utils", LOG_UTILS),
+        ("dmx", LOG_DMX),
+        ("ssdp", LOG_SSDP),
+        ("dvb", LOG_DVB),
+        ("ddci", LOG_DDCI),
+    ];
+    let all = module_mask("all");
+    assert_eq!(all, ALL_LOG_MODULES);
+    assert_eq!(modules.len(), LOG_LEVELS.len());
+    for (name, bit) in modules {
+        assert_eq!(module_mask(name), bit, "module {name}");
+        assert_ne!(all & bit, 0, "\"all\" misses {name}");
+    }
     assert_eq!(module_mask("nope"), 0);
     assert_eq!(ALL_LOG_MODULES, (1 << LOG_LEVELS.len()) - 1);
 }

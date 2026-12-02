@@ -88,8 +88,12 @@ pub struct NetceiverInfoRaw {
     pub tuner_timeout: c_int,
     pub ip: libc::in6_addr,
     pub def_con: c_int,
+    // libc::time_t is deprecated on musl pending libc 1.0 (rust-lang/libc#1848).
+    #[allow(deprecated)]
     pub system_uptime: libc::time_t,
+    #[allow(deprecated)]
     pub process_uptime: libc::time_t,
+    #[allow(deprecated)]
     pub lastseen: libc::time_t,
     pub tuner: *mut TunerInfoRaw,
     pub ci: RecvCacapsRaw,
