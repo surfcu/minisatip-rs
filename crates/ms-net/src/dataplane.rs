@@ -286,21 +286,15 @@ impl ContinuityCounter {
         self.errors
     }
 
-    /// `get_adapter_ccerrs`: sum of `cc_err` for the two busiest PIDs.
+    /// `get_adapter_ccerrs` (#1580): sum of `cc_err` over all active PIDs.
     pub fn adapter_ccerr(&self) -> u64 {
         let Some(entries) = self.entries.as_deref() else {
             return 0;
         };
-        let mut pids: Vec<(u16, u64, u64)> = self
-            .active
+        self.active
             .iter()
-            .map(|&pid| {
-                let e = &entries[usize::from(pid)];
-                (pid, e.packets, e.errors)
-            })
-            .collect();
-        pids.sort_by(|a, b| b.1.cmp(&a.1).then(a.0.cmp(&b.0)));
-        pids.iter().take(2).map(|&(_, _, errs)| errs).sum()
+            .map(|&pid| entries[usize::from(pid)].errors)
+            .sum()
     }
 
     /// Checks one 188-byte packet; `true` when its counter was out of sequence.

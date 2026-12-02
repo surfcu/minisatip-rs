@@ -80,4 +80,13 @@ fn test_set_ca_channels_parsing() {
         0x1400,
         "Expected 20th CAID to be 0x1400"
     );
+
+    // CAIDs over 0xFFFF are out of range and skipped (#1585).
+    let d = set_ca_channels("1:1-10900");
+    assert!(d.allocated(1), "Expected ca_devices[1] to be allocated");
+    let slot = d.slots.get(1).unwrap();
+    assert!(
+        slot.caids().is_empty() && !slot.has_forced_caids,
+        "CAID > 0xFFFF must not truncate to 0x0900"
+    );
 }

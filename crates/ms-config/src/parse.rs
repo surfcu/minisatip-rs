@@ -980,7 +980,18 @@ impl Parser<'_> {
                     self.opts.dvr_buffer = DVR_BUFFER;
                 }
             }
-            OptId::AppBuffer => self.opts.max_sbuf = c_atoi(value),
+            OptId::AppBuffer => {
+                let val = c_atoi(value);
+                if (1..2048).contains(&val) {
+                    self.opts.max_sbuf = val;
+                } else {
+                    ms_log::log!(
+                        "-B {}: not 1 to 2047 MB, keeping {} MB",
+                        value,
+                        self.opts.max_sbuf
+                    );
+                }
+            }
             OptId::ClientSendBuffer => {
                 self.opts.output_buffer = c_atoi(value).wrapping_mul(1024);
             }
@@ -2033,7 +2044,7 @@ fn parse_strict_adapter_range(token: &str) -> Option<(i32, i32)> {
     }
 }
 
-fn parse_hex_prefix(text: &str) -> Option<u32> {
+fn parse_hex_prefix(text: &str) -> Option<u16> {
     let mut value: u64 = 0;
     let mut digits = 0usize;
     for byte in text.bytes() {
@@ -2046,10 +2057,10 @@ fn parse_hex_prefix(text: &str) -> Option<u32> {
         value = value.checked_mul(16)?.checked_add(digit)?;
         digits += 1;
     }
-    if digits == 0 || value == 0 || value > u64::from(u32::MAX) {
+    if digits == 0 || value == 0 || value > u64::from(u16::MAX) {
         return None;
     }
-    Some(value as u32)
+    Some(value as u16)
 }
 
 fn valid_bind_dev(value: &str) -> bool {

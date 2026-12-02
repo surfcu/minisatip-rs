@@ -101,7 +101,7 @@ impl DvbcaSettings {
             .force_ci
             .extend(opts.force_ci.iter().map(|a| usize::from(*a)));
         for c in &opts.ca_channels {
-            let caids = c.caids.iter().map(|caid| *caid as u16).collect();
+            let caids = c.caids.clone();
             settings.channels.insert(
                 usize::from(c.adapter),
                 (

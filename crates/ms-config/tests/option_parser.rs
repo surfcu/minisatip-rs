@@ -802,3 +802,22 @@ fn signal_multiplier_supports_ranges_per_token_force_reset_and_wildcard_force() 
     assert!(wild.signal_multipliers[0].force.strength_percent);
     assert!(wild.signal_multipliers[0].force.snr_decibel);
 }
+
+#[test]
+fn app_buffer_and_ca_channel_caid_bounds_match_upstream_1585() {
+    assert_eq!(parse(&["-B", "1"]).max_sbuf, 1);
+    assert_eq!(parse(&["-B", "2047"]).max_sbuf, 2047);
+    assert_eq!(parse(&["-B", "0"]).max_sbuf, 10);
+    assert_eq!(parse(&["-B", "-5"]).max_sbuf, 10);
+    assert_eq!(parse(&["-B", "2048"]).max_sbuf, 10);
+    assert_eq!(parse(&["-B", "4096"]).max_sbuf, 10);
+    assert_eq!(parse(&["-B", "32", "-B", "2048"]).max_sbuf, 32);
+
+    let opts = parse(&["-c", "1:1-10900-FFFF-0500"]);
+    assert_eq!(opts.ca_channels.len(), 1);
+    assert_eq!(opts.ca_channels[0].caids, vec![0xFFFF, 0x0500]);
+
+    let only_overflow = parse(&["-c", "1:1-10900"]);
+    assert_eq!(only_overflow.ca_channels.len(), 1);
+    assert!(only_overflow.ca_channels[0].caids.is_empty());
+}

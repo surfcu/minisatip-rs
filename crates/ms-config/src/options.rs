@@ -295,7 +295,7 @@ pub struct CaChannels {
     /// Maximum number of CAPMTs.
     pub max_ca_pmt: i32,
     /// Forced CAIDs, in option order.
-    pub caids: Vec<u32>,
+    pub caids: Vec<u16>,
 }
 
 /// Runtime CI+ selection policy (`--ci-plus`).

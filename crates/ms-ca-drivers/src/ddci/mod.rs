@@ -2722,11 +2722,12 @@ impl Ddci {
             let c = self.channels.entry(sid as u16).or_default();
             c.sid = sid as u16;
             c.locked = true;
+            c.ddci.clear();
             n += 1;
             let mut shown = String::new();
             for (i, item) in list.trim().split(',').enumerate() {
                 let v = parse_int(item, -1);
-                if v != -1 {
+                if (0..MAX_ADAPTERS as i64).contains(&v) && c.ddci.len() < MAX_ADAPTERS {
                     // C++ separates on the argument index, even after a skip.
                     if i > 0 {
                         shown.push(',');

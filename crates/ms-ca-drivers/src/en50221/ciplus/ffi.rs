@@ -28,9 +28,8 @@ pub(super) fn reset_callback_error() {
     LAST_CALLBACK_ERROR.with(|error| error.set(-1));
 }
 
-/// C++ `verify_cb`: ignores `ok` and accepts only expired/not-yet-valid
-/// certificates, which is how the real CI+ chains verify.
-unsafe extern "C" fn verify_cb(_ok: c_int, ctx: *mut X509_STORE_CTX) -> c_int {
+/// C++ `verify_cb` (#1584): accepts expired/not-yet-valid certs, else `ok`.
+unsafe extern "C" fn verify_cb(ok: c_int, ctx: *mut X509_STORE_CTX) -> c_int {
     if ctx.is_null() {
         return 0;
     }
@@ -38,10 +37,12 @@ unsafe extern "C" fn verify_cb(_ok: c_int, ctx: *mut X509_STORE_CTX) -> c_int {
     let error = unsafe { openssl_sys::X509_STORE_CTX_get_error(ctx) };
     #[cfg(test)]
     LAST_CALLBACK_ERROR.with(|last| last.set(error));
-    c_int::from(
-        error == openssl_sys::X509_V_ERR_CERT_NOT_YET_VALID
-            || error == openssl_sys::X509_V_ERR_CERT_HAS_EXPIRED,
-    )
+    if error == openssl_sys::X509_V_ERR_CERT_NOT_YET_VALID
+        || error == openssl_sys::X509_V_ERR_CERT_HAS_EXPIRED
+    {
+        return 1;
+    }
+    ok
 }
 
 /// Installs `verify_cb` on a store context.

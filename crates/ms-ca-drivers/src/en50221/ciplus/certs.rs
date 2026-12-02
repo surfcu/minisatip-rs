@@ -238,7 +238,7 @@ mod tests {
     }
 
     #[test]
-    fn valid_dated_root_is_rejected() {
+    fn valid_dated_chain_is_accepted_and_foreign_rejected() {
         let pki = pki();
         let dir = temp_dir("valid-root");
         let now = SystemTime::now()
@@ -259,7 +259,7 @@ mod tests {
             &not_before,
             &not_after,
         );
-        let leaf = build_cert(
+        let valid_leaf = build_cert(
             "0123456789ABCDEF",
             &pki.host_device_key,
             "Valid Root",
@@ -267,24 +267,61 @@ mod tests {
             Some(&root),
             false,
             91,
+            &not_before,
+            &not_after,
+        );
+        let expired_leaf = build_cert(
+            "FEDCBA9876543210",
+            &pki.host_device_key,
+            "Valid Root",
+            &pki.root_key,
+            Some(&root),
+            false,
+            92,
             &expired_before,
             &expired_after,
         );
+        let foreign_key = key();
+        let foreign = build_cert(
+            "Foreign Self Signed",
+            &foreign_key,
+            "Foreign Self Signed",
+            &foreign_key,
+            None,
+            true,
+            93,
+            &not_before,
+            &not_after,
+        );
         let root_path = dir.join("root.pem");
-        let leaf_path = dir.join("leaf.pem");
+        let valid_leaf_path = dir.join("valid_leaf.pem");
+        let expired_leaf_path = dir.join("expired_leaf.pem");
+        let foreign_path = dir.join("foreign.pem");
         write_pem(&root_path, &[&cert_pem(&root)]);
-        write_pem(&leaf_path, &[&cert_pem(&leaf)]);
+        write_pem(&valid_leaf_path, &[&cert_pem(&valid_leaf)]);
+        write_pem(&expired_leaf_path, &[&cert_pem(&expired_leaf)]);
+        write_pem(&foreign_path, &[&cert_pem(&foreign)]);
 
         let mut ctx = CertCtx::new();
         assert!(ctx.load_and_check(path_arg(&root_path)).unwrap().is_none());
         assert!(
-            ctx.load_and_check(path_arg(&leaf_path)).unwrap().is_none(),
-            "C++ verify_cb rejects certificates that are not expired"
+            ctx.load_and_check(path_arg(&valid_leaf_path))
+                .unwrap()
+                .is_some(),
+            "valid-dated leaf signed by a valid-dated root verifies (#1584)"
         );
-        assert_eq!(
-            ctx.last_error.get(),
-            openssl_sys::X509_V_OK,
-            "the callback rejected a valid-dated certificate without a verify error"
+        assert_eq!(ctx.last_error.get(), openssl_sys::X509_V_OK);
+        assert!(
+            ctx.load_and_check(path_arg(&expired_leaf_path))
+                .unwrap()
+                .is_some(),
+            "expired leaf under a valid-dated root verifies"
+        );
+        assert!(
+            ctx.load_and_check(path_arg(&foreign_path))
+                .unwrap()
+                .is_none(),
+            "untrusted valid-dated self-signed certificate is still rejected"
         );
         std::fs::remove_dir_all(dir).ok();
     }

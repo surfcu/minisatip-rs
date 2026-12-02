@@ -207,8 +207,7 @@ impl CaRegistry {
             let dev = self.device(i);
             for &caid in &c.caids {
                 if dev.caids.len() < MAX_CAID {
-                    // `ca_device_t::caid[]` is uint16_t.
-                    dev.caids.push(caid as u16);
+                    dev.caids.push(caid);
                     dev.has_forced_caids = true;
                 }
             }

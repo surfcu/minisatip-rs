@@ -92,6 +92,26 @@ fn test_channels() {
     );
     assert_eq!(x.channels[&300].ddci, [1, 2]);
     assert_eq!(x.channels.len(), 3, "Expected two channels after loading");
+
+    // Reloading replaces the SID list instead of appending (#1585).
+    x.load_channels(&path).unwrap();
+    assert_eq!(x.channels[&300].ddci, [1, 2]);
+
+    // Out-of-range DDCI IDs are skipped and lists are capped at MAX_ADAPTERS.
+    let overflow: Vec<String> = (0..MAX_ADAPTERS + 5).map(|i| (i % 4).to_string()).collect();
+    std::fs::write(
+        &path,
+        format!(
+            "500: -2, 0, {}, 99, 255\n600: {}\n",
+            MAX_ADAPTERS,
+            overflow.join(",")
+        ),
+    )
+    .unwrap();
+    x.load_channels(&path).unwrap();
+    assert_eq!(x.channels[&500].ddci, [0, 99]);
+    assert_eq!(x.channels[&600].ddci.len(), MAX_ADAPTERS);
+
     std::fs::remove_dir_all(&dir).unwrap();
 }
 

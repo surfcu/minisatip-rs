@@ -683,7 +683,7 @@ fn continuity_counter_skips_all_pid_mode_and_forgets_removed_pids() {
 }
 
 #[test]
-fn adapter_ccerr_sums_only_the_two_busiest_pids() {
+fn adapter_ccerr_sums_all_active_pids() {
     let mut cc = ContinuityCounter::new();
     // PID 0x100: 6 packets, 1 error.
     for counter in [0u32, 1, 2, 3, 4, 6] {
@@ -698,7 +698,11 @@ fn adapter_ccerr_sums_only_the_two_busiest_pids() {
         cc.check_packet(&ts_packet(0x102, counter));
     }
     assert_eq!(cc.errors(), 3);
-    assert_eq!(cc.adapter_ccerr(), 2, "0x102 has the fewest packets");
+    assert_eq!(
+        cc.adapter_ccerr(),
+        3,
+        "all active PIDs contribute to ad_ccerr (#1580)"
+    );
 }
 
 #[test]
