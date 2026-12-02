@@ -995,6 +995,11 @@ impl CaRuntime {
     }
 
     /// One control-loop pass: DVBAPI socket, timers, events and data-plane sync.
+    /// True when the control loop should keep a short tick (OSCam socket or pending CA sync).
+    pub fn needs_fast_tick(&self) -> bool {
+        self.dvbapi.is_some() || self.sync_dirty
+    }
+
     pub fn tick(&mut self, sched: &mut Scheduler, handles: &[Option<AdapterHandle>]) {
         let now = self.now();
         self.set_driver_time(now);

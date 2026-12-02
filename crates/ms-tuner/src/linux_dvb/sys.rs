@@ -713,17 +713,34 @@ impl DvbDevice for LinuxDvbDevice {
     }
 
     fn poll_fds(&mut self, fds: &[DemuxFd], timeout_ms: i32) -> crate::WaitReadable {
+        self.poll_fds_with_wake(fds, None, timeout_ms)
+    }
+
+    fn poll_fds_with_wake(
+        &mut self,
+        fds: &[DemuxFd],
+        wake_fd: Option<i32>,
+        timeout_ms: i32,
+    ) -> crate::WaitReadable {
         if fds.is_empty() {
             return crate::WaitReadable::Unsupported;
         }
-        let mut pfds: Vec<libc::pollfd> = fds
-            .iter()
-            .map(|fd| libc::pollfd {
+        let mut pfds: Vec<libc::pollfd> =
+            Vec::with_capacity(fds.len() + usize::from(wake_fd.is_some()));
+        for fd in fds {
+            pfds.push(libc::pollfd {
                 fd: fd.0 as libc::c_int,
                 events: libc::POLLIN,
                 revents: 0,
-            })
-            .collect();
+            });
+        }
+        if let Some(wake) = wake_fd {
+            pfds.push(libc::pollfd {
+                fd: wake as libc::c_int,
+                events: libc::POLLIN,
+                revents: 0,
+            });
+        }
         // SAFETY: `pfds` is a valid slice of `pollfd` entries for `poll`.
         let rc = unsafe { libc::poll(pfds.as_mut_ptr(), pfds.len() as libc::nfds_t, timeout_ms) };
         if rc < 0 {
@@ -735,13 +752,17 @@ impl DvbDevice for LinuxDvbDevice {
         if rc == 0 {
             return crate::WaitReadable::TimedOut;
         }
-        if pfds
+        let data_pfds = &pfds[..fds.len()];
+        if data_pfds
             .iter()
             .any(|p| (p.revents & (libc::POLLERR | libc::POLLHUP | libc::POLLNVAL)) != 0)
         {
             return crate::WaitReadable::ErrOrHup;
         }
-        crate::WaitReadable::Ready
+        if data_pfds.iter().any(|p| (p.revents & libc::POLLIN) != 0) {
+            return crate::WaitReadable::Ready;
+        }
+        crate::WaitReadable::TimedOut
     }
 }
 

@@ -44,6 +44,14 @@ const DIAG_FE_HAS_LOCK: i64 = 0x10;
 const SIGNAL_REPORT_MS: i64 = 1000;
 /// Command poll interval while the tuner has no data.
 const IDLE_POLL: Duration = Duration::from_millis(5);
+/// Upper bound on active DVB partial-read pacing (ms); stays below `udp_threshold`.
+const ACTIVE_PACE_MAX_MS: i64 = 12;
+/// Command wait for completely idle DVB adapters (no outputs, no `keep_reading`).
+const IDLE_ADAPTER_POLL: Duration = Duration::from_millis(1000);
+/// `poll(2)` cap for idle `keep_reading` adapters (e.g. empty CI slot); wakes on `WakeFd`.
+const IDLE_CI_WAIT_MS: i64 = 1000;
+/// Minimum interval between process-wide bandwidth counter folds (ms).
+const BW_SYNC_MS: i64 = 200;
 /// Null-packet PID skipped by `check_cc` (stream.cpp:905).
 const PID_NULL: u16 = 8191;
 /// Upper bound the control plane waits for a tune result.
@@ -79,12 +87,12 @@ pub struct InputHealthSnapshot {
 
 /// Atomically increments `a` if strictly below `cap`.
 fn atomic_inc_below(a: &AtomicUsize, cap: usize) -> bool {
-    let mut cur = a.load(Ordering::Relaxed);
+    let mut cur = a.load(Ordering::SeqCst);
     loop {
         if cur >= cap {
             return false;
         }
-        match a.compare_exchange_weak(cur, cur + 1, Ordering::Relaxed, Ordering::Relaxed) {
+        match a.compare_exchange_weak(cur, cur + 1, Ordering::SeqCst, Ordering::SeqCst) {
             Ok(_) => return true,
             Err(actual) => cur = actual,
         }
@@ -546,6 +554,67 @@ impl Drop for ExitGuard {
     }
 }
 
+/// Callback invoked when a data-plane thread enqueues an [`Event`] for the runtime.
+pub type EventWake = Arc<dyn Fn() + Send + Sync>;
+
+fn emit_event(events: &Sender<Event>, wake: &Option<EventWake>, event: Event) -> bool {
+    if events.send(event).is_ok() {
+        if let Some(wake) = wake {
+            wake();
+        }
+        true
+    } else {
+        false
+    }
+}
+
+/// Interrupts a data-plane thread blocked in `Tuner::wait_readable` when a command arrives.
+struct CommandWake {
+    #[cfg(target_os = "linux")]
+    fd: crate::sys::WakeFd,
+    sleeping: AtomicBool,
+}
+
+impl CommandWake {
+    fn new() -> Option<Self> {
+        #[cfg(target_os = "linux")]
+        {
+            crate::sys::WakeFd::new().ok().map(|fd| Self {
+                fd,
+                sleeping: AtomicBool::new(false),
+            })
+        }
+        #[cfg(not(target_os = "linux"))]
+        {
+            None
+        }
+    }
+
+    fn raw_fd(&self) -> Option<i32> {
+        #[cfg(target_os = "linux")]
+        {
+            Some(self.fd.raw_fd())
+        }
+        #[cfg(not(target_os = "linux"))]
+        {
+            None
+        }
+    }
+
+    fn notify_if_sleeping(&self) {
+        std::sync::atomic::fence(Ordering::SeqCst);
+        if self.sleeping.load(Ordering::SeqCst) {
+            #[cfg(target_os = "linux")]
+            self.fd.notify();
+        }
+    }
+
+    fn drain(&self) {
+        #[cfg(target_os = "linux")]
+        self.fd.drain();
+    }
+}
+
 /// Control-plane handle to one adapter's data-plane thread.
 pub struct AdapterHandle {
     adapter_id: i32,
@@ -559,6 +628,7 @@ pub struct AdapterHandle {
     pending_commands: Arc<AtomicUsize>,
     pending_table_batches: Arc<AtomicUsize>,
     latest_stats: Arc<Mutex<BTreeMap<StreamId, OutputStats>>>,
+    cmd_wake: Option<Arc<CommandWake>>,
     exited: Arc<(Mutex<bool>, Condvar)>,
     thread: Option<JoinHandle<()>>,
 }
@@ -586,6 +656,17 @@ impl AdapterHandle {
         bandwidth: Option<Arc<Bandwidth>>,
         stages: Vec<Box<dyn TsStage>>,
     ) -> io::Result<Self> {
+        Self::spawn_with_stages_and_wake(tuner, config, bandwidth, stages, None)
+    }
+
+    /// Spawns the data-plane thread with in-place stages and an optional runtime event wake.
+    pub fn spawn_with_stages_and_wake(
+        mut tuner: Box<dyn Tuner + Send>,
+        config: DataPlaneConfig,
+        bandwidth: Option<Arc<Bandwidth>>,
+        stages: Vec<Box<dyn TsStage>>,
+        event_wake: Option<EventWake>,
+    ) -> io::Result<Self> {
         let (commands, command_rx) = mpsc::channel();
         let (event_tx, events) = mpsc::channel();
         let tune_generation = Arc::new(Mutex::new(0));
@@ -594,6 +675,10 @@ impl AdapterHandle {
         let pending_commands = Arc::new(AtomicUsize::new(0));
         let pending_table_batches = Arc::new(AtomicUsize::new(0));
         let latest_stats = Arc::new(Mutex::new(BTreeMap::new()));
+        let cmd_wake = CommandWake::new().map(Arc::new);
+        if let Some(fd) = cmd_wake.as_deref().and_then(CommandWake::raw_fd) {
+            tuner.set_wake_fd(fd);
+        }
         let exited = Arc::new((Mutex::new(false), Condvar::new()));
 
         let generation = Arc::clone(&tune_generation);
@@ -602,6 +687,7 @@ impl AdapterHandle {
         let plane_pending = Arc::clone(&pending_commands);
         let plane_tables = Arc::clone(&pending_table_batches);
         let plane_stats = Arc::clone(&latest_stats);
+        let plane_wake = cmd_wake.clone();
         let plane_exited = Arc::clone(&exited);
         let adapter_id = config.adapter_id;
         let thread = thread::Builder::new()
@@ -625,6 +711,8 @@ impl AdapterHandle {
                 plane.pending_commands = plane_pending;
                 plane.pending_table_batches = plane_tables;
                 plane.latest_stats = plane_stats;
+                plane.cmd_wake = plane_wake;
+                plane.event_wake = event_wake;
                 plane.run()
             })?;
         Ok(Self {
@@ -638,6 +726,7 @@ impl AdapterHandle {
             pending_commands,
             pending_table_batches,
             latest_stats,
+            cmd_wake,
             exited,
             thread: Some(thread),
         })
@@ -645,7 +734,11 @@ impl AdapterHandle {
 
     /// Sends a raw command; `false` when the queue is full or the thread has exited.
     pub fn send(&self, command: Command) -> bool {
-        send_budgeted_command(&self.commands, Some(&self.pending_commands), command)
+        let ok = send_budgeted_command(&self.commands, Some(&self.pending_commands), command);
+        if ok && let Some(wake) = &self.cmd_wake {
+            wake.notify_if_sleeping();
+        }
+        ok
     }
 
     /// Clone of the command sender, e.g. for an [`ms_sched::AdapterTuner`] bridge.
@@ -796,7 +889,7 @@ impl AdapterHandle {
     }
 
     fn shutdown(&mut self) {
-        let _ = self.commands.send(Command::Stop);
+        let _ = self.send(Command::Stop);
         let Some(thread) = self.thread.take() else {
             return;
         };
@@ -851,7 +944,7 @@ fn send_budgeted_command(
     );
     if let Some(pending) = pending {
         if exempt {
-            pending.fetch_add(1, Ordering::Relaxed);
+            pending.fetch_add(1, Ordering::SeqCst);
         } else if !atomic_inc_below(pending, MAX_PENDING_COMMANDS) {
             return false;
         }
@@ -896,6 +989,7 @@ pub struct DataPlaneTuner {
     commands: Sender<Command>,
     pending_commands: Option<Arc<AtomicUsize>>,
     issued_tune_seq: Option<Arc<AtomicUsize>>,
+    cmd_wake: Option<Arc<CommandWake>>,
     timeout: Duration,
 }
 
@@ -906,6 +1000,7 @@ impl DataPlaneTuner {
             commands,
             pending_commands: None,
             issued_tune_seq: None,
+            cmd_wake: None,
             timeout: TUNE_REPLY_TIMEOUT,
         }
     }
@@ -916,6 +1011,7 @@ impl DataPlaneTuner {
             commands: handle.commands.clone(),
             pending_commands: Some(Arc::clone(&handle.pending_commands)),
             issued_tune_seq: Some(Arc::clone(&handle.issued_tune_seq)),
+            cmd_wake: handle.cmd_wake.clone(),
             timeout: TUNE_REPLY_TIMEOUT,
         }
     }
@@ -926,12 +1022,17 @@ impl DataPlaneTuner {
             commands,
             pending_commands: None,
             issued_tune_seq: None,
+            cmd_wake: None,
             timeout,
         }
     }
 
     fn send_command(&self, command: Command) -> bool {
-        send_budgeted_command(&self.commands, self.pending_commands.as_deref(), command)
+        let ok = send_budgeted_command(&self.commands, self.pending_commands.as_deref(), command);
+        if ok && let Some(wake) = &self.cmd_wake {
+            wake.notify_if_sleeping();
+        }
+        ok
     }
 }
 
@@ -1028,6 +1129,10 @@ struct DataPlane {
     pending_commands: Arc<AtomicUsize>,
     pending_table_batches: Arc<AtomicUsize>,
     latest_stats: Arc<Mutex<BTreeMap<StreamId, OutputStats>>>,
+    cmd_wake: Option<Arc<CommandWake>>,
+    event_wake: Option<EventWake>,
+    last_health_locked: Option<bool>,
+    last_bw_sync_ms: i64,
     keep_reading: bool,
     poll_backoff: bool,
     /// Whether a tune was applied; lock events start after it.
@@ -1089,6 +1194,10 @@ impl DataPlane {
             pending_commands: Arc::new(AtomicUsize::new(0)),
             pending_table_batches: Arc::new(AtomicUsize::new(0)),
             latest_stats: Arc::new(Mutex::new(BTreeMap::new())),
+            cmd_wake: None,
+            event_wake: None,
+            last_health_locked: None,
+            last_bw_sync_ms: -BW_SYNC_MS,
             keep_reading: false,
             poll_backoff: false,
             diag_tuned: false,
@@ -1107,6 +1216,10 @@ impl DataPlane {
     /// readings not yet taken after a tune stay silent (the default status
     /// is not a measurement), and reports are at most one per
     /// [`SIGNAL_REPORT_MS`]. A pending change is sent by a later poll.
+    fn send_event(&self, event: Event) -> bool {
+        emit_event(&self.events, &self.event_wake, event)
+    }
+
     fn report_signal(&mut self, signal: SignalStatus, now: i64) {
         if !self.diag_tuned || !self.signal_read || self.reported_signal == Some(signal) {
             return;
@@ -1119,7 +1232,7 @@ impl DataPlane {
         }
         self.reported_signal = Some(signal);
         self.last_signal_ms = Some(now);
-        let _ = self.events.send(Event::Signal(Some(signal)));
+        self.send_event(Event::Signal(Some(signal)));
     }
 
     /// Emits `lock` on a change and `signal` beyond the threshold, at most
@@ -1169,7 +1282,7 @@ impl DataPlane {
     fn wait_when_idle(&mut self) {
         if self.outputs.is_empty() && !self.keep_reading {
             self.poll_backoff = false;
-            self.wait_commands(Duration::from_millis(STREAM_TIMER_MS as u64));
+            self.wait_commands(IDLE_ADAPTER_POLL);
             return;
         }
         // Back off after POLLERR/POLLHUP or an empty read after Ready so persistent errors never spin.
@@ -1177,14 +1290,31 @@ impl DataPlane {
             self.wait_commands(IDLE_POLL);
             return;
         }
-        let mut cap_ms = STREAM_TIMER_MS;
+        let mut cap_ms = if self.outputs.is_empty() {
+            IDLE_CI_WAIT_MS
+        } else {
+            STREAM_TIMER_MS
+        };
         if !self.buf.is_empty() && !self.wait_new_stream {
             cap_ms = cap_ms.min(FORCE_SEND_MS);
         }
-        match self
-            .tuner
-            .wait_readable(Duration::from_millis(cap_ms as u64))
-        {
+        let wait_result = if let Some(wake) = self.cmd_wake.as_ref() {
+            wake.sleeping.store(true, Ordering::SeqCst);
+            if self.pending_commands.load(Ordering::SeqCst) > 0 {
+                wake.sleeping.store(false, Ordering::SeqCst);
+                return;
+            }
+            let res = self
+                .tuner
+                .wait_readable(Duration::from_millis(cap_ms as u64));
+            wake.sleeping.store(false, Ordering::SeqCst);
+            wake.drain();
+            res
+        } else {
+            self.tuner
+                .wait_readable(Duration::from_millis(cap_ms as u64))
+        };
+        match wait_result {
             WaitReadable::Unsupported => self.wait_commands(IDLE_POLL),
             WaitReadable::TimedOut => {}
             // Run the next read immediately (clears dvr overflow on POLLERR), then back off if still empty.
@@ -1218,13 +1348,34 @@ impl DataPlane {
         }
     }
 
+    fn pace_duration(&self) -> Duration {
+        let min_ms = IDLE_POLL.as_millis() as i64;
+        if self.keep_reading || self.threshold_ms <= min_ms {
+            return IDLE_POLL;
+        }
+        let now = self.mono_us() / 1000;
+        let rem =
+            (self.last_send_ms + self.threshold_ms + 1 - now).clamp(min_ms, ACTIVE_PACE_MAX_MS);
+        Duration::from_millis(rem as u64)
+    }
+
     fn wait_after_read(&mut self, got_data: bool, pace_wait: &mut bool) {
         if got_data {
+            if self.full_reads == 0
+                && self.tuner.drained_on_partial()
+                && (self.keep_reading || !self.outputs.is_empty())
+            {
+                // Non-full Linux DVR read already hit EAGAIN; pace directly without a wasted retry.
+                self.poll_backoff = false;
+                *pace_wait = false;
+                self.wait_commands(self.pace_duration());
+                return;
+            }
             // Pace the first empty-read wait after a partial-buffer burst via IDLE_POLL.
             *pace_wait = self.full_reads == 0;
         } else if std::mem::take(pace_wait) && (self.keep_reading || !self.outputs.is_empty()) {
             self.poll_backoff = false;
-            self.wait_commands(IDLE_POLL);
+            self.wait_commands(self.pace_duration());
         } else {
             self.wait_when_idle();
         }
@@ -1279,7 +1430,7 @@ impl DataPlane {
                     }
                     None => {
                         if let Err(error) = result {
-                            let _ = self.events.send(Event::TunerError(error.to_string()));
+                            self.send_event(Event::TunerError(error.to_string()));
                         }
                     }
                 }
@@ -1300,12 +1451,13 @@ impl DataPlane {
                 {
                     let cc = self.continuity.errors();
                     self.last_health_cc = cc;
+                    self.last_health_locked = None;
                     let mut health = lock_counter(&self.input_health);
                     health.current_locked = None;
                     health.unlock_seq = health.unlock_seq.wrapping_add(1);
                     health.cc_errors = cc;
                 }
-                let _ = self.events.send(Event::Signal(None));
+                self.send_event(Event::Signal(None));
                 self.update_tuner_pids();
             }
             Command::Standby => self.standby_if_idle(),
@@ -1439,7 +1591,10 @@ impl DataPlane {
                 }
                 let _ = reply.send(stats);
             }
-            Command::Stop => self.running = false,
+            Command::Stop => {
+                self.force_sync_bandwidth();
+                self.running = false;
+            }
         }
     }
 
@@ -1451,9 +1606,20 @@ impl DataPlane {
         }
     }
 
-    /// Folds output counters into the process-wide bandwidth window and asks it
-    /// to update the snapshot (`calculate_bw`, stream.cpp:1287-1327).
+    /// Folds output counters into the process-wide bandwidth window at most every [`BW_SYNC_MS`].
     fn sync_bandwidth(&mut self) {
+        if self.bandwidth.is_none() {
+            return;
+        }
+        let now = self.mono_us() / 1000;
+        if now - self.last_bw_sync_ms < BW_SYNC_MS {
+            return;
+        }
+        self.last_bw_sync_ms = now;
+        self.force_sync_bandwidth();
+    }
+
+    fn force_sync_bandwidth(&mut self) {
         let Some(bandwidth) = self.bandwidth.clone() else {
             return;
         };
@@ -1484,7 +1650,7 @@ impl DataPlane {
             tuner_pids.remove(PID_ALL);
         }
         if let Err(error) = self.tuner.set_pids(&tuner_pids) {
-            let _ = self.events.send(Event::TunerError(error.to_string()));
+            self.send_event(Event::TunerError(error.to_string()));
             return;
         }
         self.continuity.retain_pids(&pids);
@@ -1507,7 +1673,7 @@ impl DataPlane {
             }
             Err(error) => {
                 self.poll_backoff = true;
-                let _ = self.events.send(Event::TunerError(error.to_string()));
+                self.send_event(Event::TunerError(error.to_string()));
                 return false;
             }
         };
@@ -1665,14 +1831,10 @@ impl DataPlane {
             && atomic_inc_below(&self.pending_table_batches, MAX_PENDING_TABLE_BATCHES)
         {
             let generation = *lock_counter(&self.tune_generation);
-            if self
-                .events
-                .send(Event::TablePackets {
-                    generation,
-                    packets: tapped,
-                })
-                .is_err()
-            {
+            if !self.send_event(Event::TablePackets {
+                generation,
+                packets: tapped,
+            }) {
                 atomic_dec_sat(&self.pending_table_batches);
             }
         }
@@ -1684,19 +1846,22 @@ impl DataPlane {
         }
         let mono = self.mono_us();
         let now = mono / 1000;
-        let wall = SystemTime::now();
         let signal = self.tuner.status();
         if self.signal_read {
             self.diag_status(&signal, now);
             if self.diag_tuned {
                 let cc = self.continuity.errors();
-                self.last_health_cc = cc;
-                let mut health = lock_counter(&self.input_health);
-                if !signal.locked && health.current_locked != Some(false) {
-                    health.unlock_seq = health.unlock_seq.wrapping_add(1);
+                if self.last_health_locked != Some(signal.locked) || cc != self.last_health_cc {
+                    let unlock = !signal.locked && self.last_health_locked != Some(false);
+                    self.last_health_locked = Some(signal.locked);
+                    self.last_health_cc = cc;
+                    let mut health = lock_counter(&self.input_health);
+                    if unlock {
+                        health.unlock_seq = health.unlock_seq.wrapping_add(1);
+                    }
+                    health.current_locked = Some(signal.locked);
+                    health.cc_errors = cc;
                 }
-                health.current_locked = Some(signal.locked);
-                health.cc_errors = cc;
             }
         }
         self.report_signal(signal, now);
@@ -1708,6 +1873,8 @@ impl DataPlane {
             self.log_idle_pids("idle", now);
         }
         let mut closed = Vec::new();
+        let mut wall: Option<SystemTime> = None;
+        let mut any_timer_fired = false;
         for (stream_id, subscriber) in &mut self.outputs {
             // stream.cpp:1337-1340: a failed send (`sid->timeout = 1`) closes now.
             if subscriber.output.forced_close() {
@@ -1717,6 +1884,7 @@ impl DataPlane {
             if now - subscriber.last_timer_ms <= STREAM_TIMER_MS {
                 continue;
             }
+            any_timer_fired = true;
             subscriber.last_timer_ms = now;
             if subscriber.output.poll_rtcp() {
                 // stream.cpp:1455,1459: `rtcp_confirm` logs once per callback.
@@ -1736,7 +1904,11 @@ impl DataPlane {
                     "Acknowledging stream sid {} via rtcp packet",
                     stream_id
                 );
-                let _ = self.events.send(Event::RtcpReceived(*stream_id));
+                emit_event(
+                    &self.events,
+                    &self.event_wake,
+                    Event::RtcpReceived(*stream_id),
+                );
             }
             let input = DescribeInput {
                 adapter_id: self.config.adapter_id,
@@ -1745,7 +1917,8 @@ impl DataPlane {
                 use_adapter: true,
                 pids: &subscriber.pids,
             };
-            let result = subscriber.output.on_timer(now, mono, wall, || {
+            let wall_now = *wall.get_or_insert_with(SystemTime::now);
+            let result = subscriber.output.on_timer(now, mono, wall_now, || {
                 let description = describe_adapter(&input);
                 ms_log::logl!(
                     ms_log::LOG_ADAPTER,
@@ -1760,11 +1933,11 @@ impl DataPlane {
                 closed.push(*stream_id);
             }
         }
-        for stream_id in closed {
-            self.close(stream_id);
+        for stream_id in &closed {
+            self.close(*stream_id);
         }
         self.report_continuity(now);
-        if !self.outputs.is_empty() {
+        if (any_timer_fired || !closed.is_empty()) && !self.outputs.is_empty() {
             self.sync_latest_stats();
         }
     }
@@ -1780,7 +1953,7 @@ impl DataPlane {
         }
         self.last_cc_report_ms = now_ms;
         self.reported_cc_errors = errors;
-        let _ = self.events.send(Event::ContinuityErrors(errors));
+        self.send_event(Event::ContinuityErrors(errors));
     }
 
     fn flush_queues(&mut self) {
@@ -1812,9 +1985,7 @@ impl DataPlane {
             // The output-initiated closures below all lead to `close_stream`
             // (stream.cpp:376,385).
             subscriber.output.log_closing_sockets();
-            let _ = self
-                .events
-                .send(Event::OutputClosed(stream_id, subscriber.epoch));
+            self.send_event(Event::OutputClosed(stream_id, subscriber.epoch));
             self.update_tuner_pids();
             self.standby_if_idle();
             #[cfg(feature = "diag-log")]
@@ -1830,6 +2001,7 @@ impl DataPlane {
             self.tuner.standby();
             let cc = self.continuity.errors();
             self.last_health_cc = cc;
+            self.last_health_locked = None;
             let mut health = lock_counter(&self.input_health);
             health.current_locked = None;
             health.unlock_seq = health.unlock_seq.wrapping_add(1);
@@ -3014,5 +3186,131 @@ mod tests {
         assert_eq!(bw.snapshot().reads, 0, "zero-byte read does not record");
         plane.standby_if_idle();
         assert_eq!(standby_calls.load(Ordering::Relaxed), 1);
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn command_wake_interrupts_sleeping_wait_readable_immediately() {
+        use std::os::fd::AsRawFd;
+        use std::os::unix::net::UnixStream;
+
+        struct PollWakeTuner {
+            rx: UnixStream,
+            wake_fd: Option<i32>,
+            wait_calls: Arc<AtomicUsize>,
+        }
+
+        impl Tuner for PollWakeTuner {
+            fn tune(&mut self, _params: &TuneParams) -> TunerResult<()> {
+                Ok(())
+            }
+            fn set_pids(&mut self, _pids: &PidSet) -> TunerResult<()> {
+                Ok(())
+            }
+            fn status(&self) -> SignalStatus {
+                SignalStatus::default()
+            }
+            fn read(&mut self, _buf: &mut TsBuf) -> TunerResult<usize> {
+                Ok(0)
+            }
+            fn set_wake_fd(&mut self, fd: i32) {
+                self.wake_fd = Some(fd);
+            }
+            fn wait_readable(&mut self, timeout: Duration) -> WaitReadable {
+                self.wait_calls.fetch_add(1, Ordering::SeqCst);
+                let ms = timeout.as_millis().min(i32::MAX as u128) as i32;
+                match self.wake_fd {
+                    Some(wake_fd) => {
+                        crate::sys::poll_wait_readable_or_wake(self.rx.as_raw_fd(), wake_fd, ms)
+                    }
+                    None => crate::sys::poll_wait_readable(self.rx.as_raw_fd(), ms),
+                }
+            }
+        }
+
+        let (_tx, rx) = UnixStream::pair().unwrap();
+        rx.set_nonblocking(true).unwrap();
+        let wait_calls = Arc::new(AtomicUsize::new(0));
+        let handle = AdapterHandle::spawn(
+            Box::new(PollWakeTuner {
+                rx,
+                wake_fd: None,
+                wait_calls: Arc::clone(&wait_calls),
+            }),
+            DataPlaneConfig::default(),
+        )
+        .unwrap();
+        assert!(handle.send(Command::KeepReading(true)));
+
+        let deadline = Instant::now() + Duration::from_secs(2);
+        while wait_calls.load(Ordering::SeqCst) == 0 && Instant::now() < deadline {
+            thread::sleep(Duration::from_millis(5));
+        }
+        assert!(wait_calls.load(Ordering::SeqCst) >= 1);
+        thread::sleep(Duration::from_millis(120));
+        let calls_after_idle = wait_calls.load(Ordering::SeqCst);
+        assert!(
+            calls_after_idle <= 3,
+            "idle CI wait should not busy-poll (got {calls_after_idle} waits)"
+        );
+
+        let t0 = Instant::now();
+        handle.stop();
+        assert!(
+            t0.elapsed() < Duration::from_millis(250),
+            "CommandWake must interrupt 1000 ms wait_readable immediately, took {:?}",
+            t0.elapsed()
+        );
+    }
+
+    #[test]
+    fn drained_on_partial_skips_redundant_empty_read_while_pacing() {
+        struct DrainedTuner;
+
+        impl Tuner for DrainedTuner {
+            fn tune(&mut self, _params: &TuneParams) -> TunerResult<()> {
+                Ok(())
+            }
+            fn set_pids(&mut self, _pids: &PidSet) -> TunerResult<()> {
+                Ok(())
+            }
+            fn status(&self) -> SignalStatus {
+                SignalStatus::default()
+            }
+            fn read(&mut self, _buf: &mut TsBuf) -> TunerResult<usize> {
+                Ok(0)
+            }
+            fn drained_on_partial(&self) -> bool {
+                true
+            }
+        }
+
+        let (_cmd_tx, cmd_rx) = mpsc::channel();
+        let (evt_tx, _evt_rx) = mpsc::channel();
+        let mut plane = DataPlane::new(
+            Box::new(DrainedTuner),
+            DataPlaneConfig {
+                threshold_ms: 25,
+                ..DataPlaneConfig::default()
+            },
+            cmd_rx,
+            evt_tx,
+            None,
+        );
+        plane.last_send_ms = plane.mono_us() / 1000;
+        let pace = plane.pace_duration();
+        assert!(
+            pace >= IDLE_POLL && pace <= Duration::from_millis(ACTIVE_PACE_MAX_MS as u64),
+            "active DVB pace should clamp to 5..={ACTIVE_PACE_MAX_MS} ms, got {pace:?}"
+        );
+
+        plane.handle(Command::KeepReading(true));
+        assert_eq!(plane.pace_duration(), IDLE_POLL);
+
+        // Partial read on a drained-on-partial tuner paces directly without arming pace_wait.
+        let mut pace_wait = true;
+        plane.full_reads = 0;
+        plane.wait_after_read(true, &mut pace_wait);
+        assert!(!pace_wait);
     }
 }

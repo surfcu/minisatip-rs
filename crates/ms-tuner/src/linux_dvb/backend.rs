@@ -92,6 +92,7 @@ pub struct LinuxDvbTuner<D: DvbDevice = LinuxDvbDevice> {
     psi: Vec<u8>,
     read_buf: Vec<u8>,
     master_registry: Option<MasterRegistry>,
+    wake_fd: Option<i32>,
 }
 
 impl LinuxDvbTuner<LinuxDvbDevice> {
@@ -182,6 +183,7 @@ impl<D: DvbDevice> LinuxDvbTuner<D> {
             psi: Vec::new(),
             read_buf: vec![0u8; 64 * 1024],
             master_registry: None,
+            wake_fd: None,
         }
     }
 
@@ -822,6 +824,14 @@ impl<D: DvbDevice> Tuner for LinuxDvbTuner<D> {
         Some(pairs)
     }
 
+    fn set_wake_fd(&mut self, fd: i32) {
+        self.wake_fd = Some(fd);
+    }
+
+    fn drained_on_partial(&self) -> bool {
+        true
+    }
+
     fn wait_readable(&mut self, timeout: std::time::Duration) -> WaitReadable {
         if self.psi.len() >= TS_PACKET_SIZE || self.partial.len() >= TS_PACKET_SIZE {
             return WaitReadable::Ready;
@@ -833,6 +843,10 @@ impl<D: DvbDevice> Tuner for LinuxDvbTuner<D> {
                     fds.push(*fd);
                 }
             }
+        }
+        if let Some(wake) = self.wake_fd {
+            let ms = timeout.as_millis().min(i32::MAX as u128) as i32;
+            return self.dev.poll_fds_with_wake(&fds, Some(wake), ms);
         }
         let ms = timeout.as_millis().min(MAX_WAIT_MS) as i32;
         self.dev.poll_fds(&fds, ms)

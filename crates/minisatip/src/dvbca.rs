@@ -3,7 +3,7 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::sync::Arc;
-use std::sync::mpsc::{self, Receiver, RecvTimeoutError, Sender};
+use std::sync::mpsc::{self, Receiver, RecvTimeoutError, Sender, TryRecvError};
 use std::thread::{self, JoinHandle};
 use std::time::Duration;
 
@@ -14,6 +14,7 @@ use ms_ca_drivers::en50221::device::{
 };
 use ms_ca_drivers::en50221::{AdapterInfo, CaOpener, CaRegistry, Clock, InitResult, ServiceWindow};
 use ms_config::Options;
+use ms_net::dataplane::EventWake;
 use ms_net::web::CamMenuOp;
 
 /// `DEFAULT_CA_PMT` (ca.h:11).
@@ -302,10 +303,53 @@ pub struct DeviceView {
     pub menu_open: bool,
 }
 
+/// Wakes `CA_poll` when a control-plane [`Request`] arrives while blocked in `poll(2)`.
+struct CaWake {
+    #[cfg(target_os = "linux")]
+    fd: ms_net::sys::WakeFd,
+}
+
+impl CaWake {
+    fn new() -> Option<Self> {
+        #[cfg(target_os = "linux")]
+        {
+            ms_net::sys::WakeFd::new().ok().map(|fd| Self { fd })
+        }
+        #[cfg(not(target_os = "linux"))]
+        {
+            None
+        }
+    }
+
+    fn notify(&self) {
+        #[cfg(target_os = "linux")]
+        self.fd.notify();
+    }
+
+    #[cfg(target_os = "linux")]
+    fn raw_fd(&self) -> i32 {
+        self.fd.raw_fd()
+    }
+
+    #[cfg(target_os = "linux")]
+    fn drain(&self) {
+        self.fd.drain();
+    }
+}
+
+fn send_notice(notices: &Sender<Notice>, wake: &Option<EventWake>, notice: Notice) {
+    if notices.send(notice).is_ok()
+        && let Some(wake) = wake
+    {
+        wake();
+    }
+}
+
 /// Control-thread handle of the worker.
 pub struct Dvbca {
     requests: Sender<Request>,
     notices: Receiver<Notice>,
+    wake: Option<Arc<CaWake>>,
     thread: Option<JoinHandle<()>>,
     /// Identifies this handle's entry in [`CAM_MENU`].
     serial: usize,
@@ -313,61 +357,92 @@ pub struct Dvbca {
 
 static SERIAL: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(1);
 
+type CamMenuSlot = (usize, Sender<Request>, Option<Arc<CaWake>>);
+
 thread_local! {
     /// The control thread's worker for `--cam-menu` (the web routes run on this thread).
-    static CAM_MENU: std::cell::RefCell<Option<(usize, Sender<Request>)>> =
+    static CAM_MENU: std::cell::RefCell<Option<CamMenuSlot>> =
         const { std::cell::RefCell::new(None) };
 }
 
 /// [`ms_net::web::CamMenuSend`]: queues `op` for CA `ca` on this thread's worker.
 pub fn cam_menu_command(ca: usize, op: CamMenuOp) -> bool {
     CAM_MENU.with(|slot| {
-        slot.borrow()
-            .as_ref()
-            .is_some_and(|(_, tx)| tx.send(Request::Cam { ca, op }).is_ok())
+        slot.borrow().as_ref().is_some_and(|(_, tx, wake)| {
+            let ok = tx.send(Request::Cam { ca, op }).is_ok();
+            if ok && let Some(wake) = wake {
+                wake.notify();
+            }
+            ok
+        })
     })
 }
 
 impl Dvbca {
     /// Starts the worker with `opener` for the CA device nodes.
+    #[cfg(test)]
     pub fn spawn(
         settings: DvbcaSettings,
         opener: Box<dyn CaOpener + Send>,
         clock: Arc<dyn Clock>,
     ) -> std::io::Result<Self> {
+        Self::spawn_with_wake(settings, opener, clock, None)
+    }
+
+    /// Starts the worker with an optional runtime wake callback invoked on every [`Notice`].
+    pub fn spawn_with_wake(
+        settings: DvbcaSettings,
+        opener: Box<dyn CaOpener + Send>,
+        clock: Arc<dyn Clock>,
+        notice_wake: Option<EventWake>,
+    ) -> std::io::Result<Self> {
         let (requests, rx) = mpsc::channel();
         let (tx, notices) = mpsc::channel();
+        let wake = CaWake::new().map(Arc::new);
+        let worker_wake = wake.clone();
         let thread = thread::Builder::new()
             // ca.cpp:4076 names the CI poller thread `CA_poll`.
             .name("CA_poll".to_owned())
             .spawn(move || {
                 ms_log::set_thread_name("CA_poll");
-                Worker::new(settings, opener, clock, tx).run(&rx)
+                let mut worker = Worker::new(settings, opener, clock, tx);
+                worker.wake = worker_wake;
+                worker.notice_wake = notice_wake;
+                worker.run(&rx)
             })?;
         let serial = SERIAL.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-        CAM_MENU.with(|slot| *slot.borrow_mut() = Some((serial, requests.clone())));
+        CAM_MENU.with(|slot| *slot.borrow_mut() = Some((serial, requests.clone(), wake.clone())));
         Ok(Self {
             requests,
             notices,
+            wake,
             thread: Some(thread),
             serial,
         })
     }
 
+    fn send_req(&self, req: Request) -> bool {
+        let ok = self.requests.send(req).is_ok();
+        if ok && let Some(wake) = &self.wake {
+            wake.notify();
+        }
+        ok
+    }
+
     /// `dvbca_init_dev` for an opened adapter; the result arrives as a notice.
     pub fn init_dev(&self, info: AdapterInfo) {
-        let _ = self.requests.send(Request::Init(info));
+        self.send_req(Request::Init(info));
     }
 
     /// Marks `/dev/ci{slot}` as owned by an Enigma2 loopback adapter.
     pub fn claim_loopback_slot(&self, slot: u32) {
-        let _ = self.requests.send(Request::ClaimLoopbackSlot(slot));
+        self.send_req(Request::ClaimLoopbackSlot(slot));
     }
 
     /// Releases a loopback claim on `/dev/ci{slot}` so live tuners may reclaim it.
     #[allow(dead_code)]
     pub fn release_loopback_slot(&self, slot: u32) {
-        let _ = self.requests.send(Request::ReleaseLoopbackSlot(slot));
+        self.send_req(Request::ReleaseLoopbackSlot(slot));
     }
 
     /// Next pending notice.
@@ -382,6 +457,7 @@ impl Dvbca {
         Self {
             requests,
             notices,
+            wake: None,
             thread: None,
             serial: 0,
         }
@@ -395,6 +471,7 @@ impl Dvbca {
         let dvbca = Self {
             requests,
             notices,
+            wake: None,
             thread: None,
             serial: 0,
         };
@@ -404,23 +481,21 @@ impl Dvbca {
     /// Queues `dvbca_process_pmt`; `None` when the worker is gone.
     fn add_pmt(&self, program: Program, update: bool) -> Option<Receiver<TablesResult>> {
         let (reply, rx) = mpsc::channel();
-        self.requests
-            .send(Request::AddPmt {
-                program: Box::new(program),
-                update,
-                reply,
-            })
-            .ok()
-            .map(|()| rx)
+        self.send_req(Request::AddPmt {
+            program: Box::new(program),
+            update,
+            reply,
+        })
+        .then_some(rx)
     }
 
     fn del_pmt(&self, adapter: usize, pmt_id: i32) {
-        let _ = self.requests.send(Request::DelPmt { adapter, pmt_id });
+        self.send_req(Request::DelPmt { adapter, pmt_id });
     }
 
     /// Replaces the requested `(adapter, pid)` set the worker's CAPMTs filter on.
     pub fn set_requested_pids(&self, pids: BTreeSet<(u16, u16)>) {
-        let _ = self.requests.send(Request::RequestedPids(pids));
+        self.send_req(Request::RequestedPids(pids));
     }
 
     /// Reports one window of an adapter's output to its CAM (`--cam-recovery`).
@@ -432,7 +507,7 @@ impl Dvbca {
         clear: u64,
         window_ms: i64,
     ) {
-        let _ = self.requests.send(Request::ScrambledWindow {
+        self.send_req(Request::ScrambledWindow {
             adapter,
             seq,
             scrambled,
@@ -449,7 +524,7 @@ impl Dvbca {
         window_ms: i64,
         services: Vec<ServiceWindow>,
     ) {
-        let _ = self.requests.send(Request::ServiceWindows {
+        self.send_req(Request::ServiceWindows {
             adapter,
             seq,
             window_ms,
@@ -480,12 +555,12 @@ impl Drop for Dvbca {
             let mut slot = slot.borrow_mut();
             if slot
                 .as_ref()
-                .is_some_and(|(serial, _)| *serial == self.serial)
+                .is_some_and(|(serial, _, _)| *serial == self.serial)
             {
                 *slot = None;
             }
         });
-        let _ = self.requests.send(Request::Stop);
+        self.send_req(Request::Stop);
         if let Some(thread) = self.thread.take() {
             let _ = thread.join();
         }
@@ -709,6 +784,8 @@ struct Worker {
     /// zero-allocates the device, so a CI starts linked to adapter 0.
     linked: BTreeMap<usize, i32>,
     notices: Sender<Notice>,
+    wake: Option<Arc<CaWake>>,
+    notice_wake: Option<EventWake>,
     /// The reconnect poller's 1 s timer (ca.cpp:4093).
     next_timer: i64,
     /// Each open CA socket's `ca_timeout` deadline: 1 s idle (`sockets_timeout(.., 1000)`,
@@ -756,28 +833,102 @@ impl Worker {
             views: BTreeMap::new(),
             linked: BTreeMap::new(),
             notices,
+            wake: None,
+            notice_wake: None,
             next_timer: 0,
             next_timeout: BTreeMap::new(),
         }
     }
 
+    fn emit_notice(&self, notice: Notice) {
+        send_notice(&self.notices, &self.notice_wake, notice);
+    }
+
     fn run(mut self, requests: &Receiver<Request>) {
+        let mut fd_ready = false;
         loop {
-            let poll = if self
+            let mut had_req = false;
+            loop {
+                match requests.try_recv() {
+                    Ok(Request::Stop) | Err(TryRecvError::Disconnected) => return,
+                    Ok(request) => {
+                        had_req = true;
+                        self.handle(request);
+                    }
+                    Err(TryRecvError::Empty) => break,
+                }
+            }
+            let progress = self.service();
+            let backoff = fd_ready && !had_req && !progress;
+            let (stop, next_fd_ready) = self.wait_next(requests, backoff);
+            if stop {
+                return;
+            }
+            fd_ready = next_fd_ready;
+        }
+    }
+
+    /// Blocks until a CA fd is readable, a `Request` arrives, or the next timer is due.
+    fn wait_next(&mut self, requests: &Receiver<Request>, backoff: bool) -> (bool, bool) {
+        #[cfg(target_os = "linux")]
+        if !backoff && let Some(wake) = self.wake.clone() {
+            let mut pfds = Vec::new();
+            let mut all_fd_backed = true;
+            for &id in self.adapters.keys() {
+                let Some(dev) = self.registry.get(id as i32) else {
+                    continue;
+                };
+                if !dev.has_link() {
+                    continue;
+                }
+                if let Some(fd) = dev.raw_fd() {
+                    let mut events = libc::POLLIN | libc::POLLERR;
+                    if dev.wants_pollpri() {
+                        events |= libc::POLLPRI;
+                    }
+                    pfds.push((fd, events));
+                } else {
+                    all_fd_backed = false;
+                    break;
+                }
+            }
+            if all_fd_backed && !pfds.is_empty() {
+                let now = self.clock.tick_ms();
+                let mut earliest = self.next_timer;
+                for &due in self.next_timeout.values() {
+                    earliest = earliest.min(due);
+                }
+                let wait_ms = (earliest - now).clamp(1, TIMER_MS) as i32;
+                wake.drain();
+                match requests.try_recv() {
+                    Ok(Request::Stop) | Err(TryRecvError::Disconnected) => return (true, false),
+                    Ok(request) => {
+                        self.handle(request);
+                        return (false, false);
+                    }
+                    Err(TryRecvError::Empty) => {}
+                }
+                let fd_ready = ms_net::sys::poll_fds_or_wake(&pfds, wake.raw_fd(), wait_ms);
+                return (false, fd_ready);
+            }
+        }
+        let poll = if backoff
+            || self
                 .adapters
                 .keys()
                 .any(|&id| self.registry.get(id as i32).is_some_and(CiDevice::has_link))
-            {
-                POLL
-            } else {
-                Duration::from_millis(250)
-            };
-            match requests.recv_timeout(poll) {
-                Ok(Request::Stop) | Err(RecvTimeoutError::Disconnected) => return,
-                Ok(request) => self.handle(request),
-                Err(RecvTimeoutError::Timeout) => {}
+        {
+            POLL
+        } else {
+            Duration::from_millis(250)
+        };
+        match requests.recv_timeout(poll) {
+            Ok(Request::Stop) | Err(RecvTimeoutError::Disconnected) => (true, false),
+            Ok(request) => {
+                self.handle(request);
+                (false, false)
             }
-            self.service();
+            Err(RecvTimeoutError::Timeout) => (false, false),
         }
     }
 
@@ -801,7 +952,7 @@ impl Worker {
                     && !own_ci
                     && self.usable.insert(id)
                 {
-                    let _ = self.notices.send(Notice::Usable(id));
+                    self.emit_notice(Notice::Usable(id));
                 }
             }
             Request::AddPmt {
@@ -995,13 +1146,17 @@ impl Worker {
             for parity in 0..2u8 {
                 let slot = usize::from(parity);
                 if dev.key[slot] != [0; 16] {
-                    let _ = self.notices.send(Notice::CcKey {
-                        pmt_ids: vec![(id, generation)],
-                        parity,
-                        key: CcKeyBytes(dev.key[slot]),
-                        iv: CcKeyBytes(dev.iv[slot]),
-                        expiry_s: 3600,
-                    });
+                    send_notice(
+                        &self.notices,
+                        &self.notice_wake,
+                        Notice::CcKey {
+                            pmt_ids: vec![(id, generation)],
+                            parity,
+                            key: CcKeyBytes(dev.key[slot]),
+                            iv: CcKeyBytes(dev.iv[slot]),
+                            expiry_s: 3600,
+                        },
+                    );
                 }
             }
         }
@@ -1102,19 +1257,25 @@ impl Worker {
         }
     }
 
-    /// Reads the CAMs, runs the 1 s timers and forwards host events.
-    fn service(&mut self) {
+    /// Reads the CAMs, runs the 1 s timers and forwards host events; true if any fd had activity.
+    fn service(&mut self) -> bool {
         let now = self.clock.tick_ms();
         let ids: Vec<usize> = self.adapters.keys().copied().collect();
+        let mut progress = false;
         for id in &ids {
             let Some(dev) = self.registry.get_mut(*id as i32) else {
                 continue;
             };
-            if dev.has_link() && !dev.service() {
-                dev.report_state("removed");
-                dev.teardown();
+            if dev.has_link() {
+                let (alive, consumed) = dev.service_checked();
+                progress |= consumed;
+                if !alive {
+                    dev.report_state("removed");
+                    dev.teardown();
+                }
             }
             if dev.take_close_request() {
+                progress = true;
                 dev.teardown();
             }
         }
@@ -1146,29 +1307,45 @@ impl Worker {
             self.forward_events(id);
             self.publish_view(id);
         }
+        progress
     }
 
-    /// Sends the device's status-page fields when they changed.
+    /// Sends the device's status-page fields when they changed (zero-alloc when unchanged).
     fn publish_view(&mut self, id: usize) {
         let Some(dev) = self.registry.get(id as i32) else {
             return;
         };
+        let state = match dev.state {
+            ms_ca_drivers::en50221::CaState::Inactive => 0,
+            ms_ca_drivers::en50221::CaState::Active => 1,
+            ms_ca_drivers::en50221::CaState::Initialized => 2,
+        };
+        let ai_session = dev.has_ai_session();
+        let mmi_session = dev.has_mmi_session();
+        let menu_open = dev.menu_open();
+        if let Some(prev) = self.views.get(&id)
+            && prev.enabled == dev.enabled
+            && prev.state == state
+            && prev.ai_session == ai_session
+            && prev.mmi_session == mmi_session
+            && prev.menu_open == menu_open
+            && prev.caids.as_slice() == dev.caids()
+            && std::str::from_utf8(dev.ci_name_bytes()).is_ok_and(|s| s == prev.ci_name)
+        {
+            return;
+        }
         let view = DeviceView {
             enabled: dev.enabled,
-            state: match dev.state {
-                ms_ca_drivers::en50221::CaState::Inactive => 0,
-                ms_ca_drivers::en50221::CaState::Active => 1,
-                ms_ca_drivers::en50221::CaState::Initialized => 2,
-            },
+            state,
             caids: dev.caids().to_vec(),
             ci_name: dev.ci_name(),
-            ai_session: dev.has_ai_session(),
-            mmi_session: dev.has_mmi_session(),
-            menu_open: dev.menu_open(),
+            ai_session,
+            mmi_session,
+            menu_open,
         };
         if self.views.get(&id) != Some(&view) {
             self.views.insert(id, view.clone());
-            let _ = self.notices.send(Notice::State(id, view));
+            self.emit_notice(Notice::State(id, view));
         }
     }
 
@@ -1179,7 +1356,7 @@ impl Worker {
                 return;
             };
             if dev.enabled && dev.has_link() && self.usable.insert(id) {
-                let _ = self.notices.send(Notice::Usable(id));
+                send_notice(&self.notices, &self.notice_wake, Notice::Usable(id));
             }
             let Some(event) = dev.next_event() else {
                 return;
@@ -1202,7 +1379,7 @@ impl Worker {
                         slot.capmt_hash_valid = false;
                         slot.forget_sent();
                     }
-                    let _ = self.notices.send(Notice::Caids(id, caids));
+                    self.emit_notice(Notice::Caids(id, caids));
                 }
                 HostEvent::ReleasePmts | HostEvent::CaSessionClosed => {
                     capmt.state = ms_ca::CaState::Inactive;
@@ -1213,7 +1390,7 @@ impl Worker {
                             .into_iter()
                             .map(|id| (id, self.programs.get(id).map_or(0, |p| p.generation)))
                             .collect();
-                        let _ = self.notices.send(Notice::Released(released));
+                        self.emit_notice(Notice::Released(released));
                     }
                 }
                 // The C++ MMI logs live in APP_MMI_handler (en50221/apps.rs).
@@ -1221,12 +1398,12 @@ impl Worker {
                 HostEvent::MmiMenu {
                     solicited: false, ..
                 } => {
-                    let _ = self.notices.send(Notice::MmiTrigger { id, kind: "menu" });
+                    self.emit_notice(Notice::MmiTrigger { id, kind: "menu" });
                 }
                 HostEvent::MmiEnquiry {
                     solicited: false, ..
                 } => {
-                    let _ = self.notices.send(Notice::MmiTrigger {
+                    self.emit_notice(Notice::MmiTrigger {
                         id,
                         kind: "enquiry",
                     });
@@ -1249,7 +1426,7 @@ impl Worker {
                                 .collect()
                         },
                     );
-                    let _ = self.notices.send(Notice::CcKey {
+                    self.emit_notice(Notice::CcKey {
                         pmt_ids: pmt_refs,
                         parity,
                         key,
@@ -1262,7 +1439,7 @@ impl Worker {
                         .into_iter()
                         .map(|id| pmt_ref(&self.programs, id))
                         .collect();
-                    let _ = self.notices.send(Notice::DisableCws(pmt_ids));
+                    self.emit_notice(Notice::DisableCws(pmt_ids));
                 }
                 HostEvent::CloseRequested => {}
             }
@@ -2268,6 +2445,7 @@ mod tests {
         let dvbca = Dvbca {
             requests,
             notices,
+            wake: None,
             thread: None,
             serial: 0,
         };
@@ -4576,6 +4754,131 @@ mod tests {
             "loopback CI adapter must never move tsmux inputs"
         );
     }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn fd_backed_ca_worker_wakes_on_request_without_busy_polling() {
+        use std::io::{Read, Write};
+        use std::os::fd::AsRawFd;
+        use std::os::unix::net::UnixStream;
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        use std::time::Instant;
+
+        struct SocketCaLink {
+            sock: UnixStream,
+            reads: Arc<AtomicUsize>,
+        }
+
+        impl CaLink for SocketCaLink {
+            fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+                self.reads.fetch_add(1, Ordering::SeqCst);
+                self.sock.read(buf)
+            }
+            fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+                self.sock.write(buf)
+            }
+            fn raw_fd(&self) -> Option<i32> {
+                Some(self.sock.as_raw_fd())
+            }
+            fn reset(&mut self) -> std::io::Result<()> {
+                Ok(())
+            }
+            fn slot_info(&mut self) -> std::io::Result<SlotInfo> {
+                Ok(SlotInfo {
+                    kind: CA_CI_LINK,
+                    flags: CA_CI_MODULE_PRESENT | CA_CI_MODULE_READY,
+                })
+            }
+        }
+
+        struct SocketOpener {
+            sock: Option<UnixStream>,
+            reads: Arc<AtomicUsize>,
+        }
+
+        impl CaOpener for SocketOpener {
+            fn open(&mut self, _path: &str) -> std::io::Result<Box<dyn CaLink>> {
+                let sock = self
+                    .sock
+                    .take()
+                    .ok_or_else(|| std::io::Error::from(std::io::ErrorKind::NotFound))?;
+                Ok(Box::new(SocketCaLink {
+                    sock,
+                    reads: Arc::clone(&self.reads),
+                }))
+            }
+        }
+
+        let (local, mut peer) = UnixStream::pair().unwrap();
+        local.set_nonblocking(true).unwrap();
+        let reads = Arc::new(AtomicUsize::new(0));
+        let wakes = Arc::new(AtomicUsize::new(0));
+        let wake_cb: EventWake = {
+            let wakes = Arc::clone(&wakes);
+            Arc::new(move || {
+                wakes.fetch_add(1, Ordering::SeqCst);
+            })
+        };
+        let dvbca = Dvbca::spawn_with_wake(
+            DvbcaSettings::default(),
+            Box::new(SocketOpener {
+                sock: Some(local),
+                reads: Arc::clone(&reads),
+            }),
+            Arc::new(ms_ca_drivers::en50221::SystemClock::default()),
+            Some(wake_cb),
+        )
+        .unwrap();
+        dvbca.init_dev(AdapterInfo::dvb(0, 0, 0));
+
+        let deadline = Instant::now() + Duration::from_secs(2);
+        let mut usable = false;
+        while Instant::now() < deadline {
+            while let Some(notice) = dvbca.try_notice() {
+                if matches!(notice, Notice::Usable(0)) {
+                    usable = true;
+                }
+            }
+            if usable {
+                break;
+            }
+            thread::sleep(Duration::from_millis(5));
+        }
+        assert!(usable, "expected Notice::Usable(0)");
+        assert!(
+            wakes.load(Ordering::SeqCst) >= 1,
+            "EventWake must fire on notice"
+        );
+
+        let reads_before = reads.load(Ordering::SeqCst);
+        thread::sleep(Duration::from_millis(160));
+        let delta = reads.load(Ordering::SeqCst) - reads_before;
+        assert!(
+            delta <= 2,
+            "fd-backed CA_poll should sleep in poll(2), not busy-poll (got {delta} reads in 160 ms)"
+        );
+
+        let reads_before_rx = reads.load(Ordering::SeqCst);
+        // Send a T_SB status TPDU from the simulated CAM and confirm immediate wakeup.
+        peer.write_all(&[0x00, 0x01, 0x80, 0x02, 0x01, 0x00])
+            .unwrap();
+        let rx_deadline = Instant::now() + Duration::from_millis(250);
+        while reads.load(Ordering::SeqCst) == reads_before_rx && Instant::now() < rx_deadline {
+            thread::sleep(Duration::from_millis(5));
+        }
+        assert!(
+            reads.load(Ordering::SeqCst) > reads_before_rx,
+            "CA_poll must wake immediately when the CA fd becomes readable"
+        );
+
+        let t0 = Instant::now();
+        drop(dvbca);
+        assert!(
+            t0.elapsed() < Duration::from_millis(250),
+            "CaWake must interrupt 1000 ms poll immediately on Stop, took {:?}",
+            t0.elapsed()
+        );
+    }
 }
 
 #[cfg(test)]
@@ -4624,6 +4927,7 @@ mod pending_tests {
         let dvbca = Dvbca {
             requests,
             notices,
+            wake: None,
             thread: None,
             serial: 0,
         };

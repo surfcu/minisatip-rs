@@ -475,6 +475,16 @@ impl CaDevice {
         self.link.is_some()
     }
 
+    /// Underlying OS fd for `poll(2)` when the link is backed by a real fd or socket.
+    pub fn raw_fd(&self) -> Option<i32> {
+        self.link.as_deref().and_then(CaLink::raw_fd)
+    }
+
+    /// Enigma CA devices signal module removal via `POLLPRI`.
+    pub fn wants_pollpri(&self) -> bool {
+        self.mode == LinkMode::Enigma
+    }
+
     /// Replaces the device handle (`d->fd`).
     pub fn set_link(&mut self, link: Option<Box<dyn CaLink>>) {
         self.link = link;
@@ -1005,6 +1015,12 @@ impl CaDevice {
 
     /// Runs the read callback and `ca_read` until the device has nothing left; false on EOF.
     pub fn service(&mut self) -> bool {
+        self.service_checked().0
+    }
+
+    /// Like [`Self::service`], also reporting whether any packet or EOF was consumed from the link.
+    pub fn service_checked(&mut self) -> (bool, bool) {
+        let mut consumed = false;
         loop {
             let r = match self.mode {
                 LinkMode::Tpdu => self.read_tpdu(),
@@ -1018,12 +1034,15 @@ impl CaDevice {
             };
             match r {
                 ReadOutcome::Data(d) if !d.is_empty() => {
+                    consumed = true;
                     self.last_rx_ms = self.now();
                     self.handle_spdu(&d);
                 }
-                ReadOutcome::Data(_) => {}
-                ReadOutcome::Again => return true,
-                ReadOutcome::Eof => return false,
+                ReadOutcome::Data(_) => {
+                    consumed = true;
+                }
+                ReadOutcome::Again => return (true, consumed),
+                ReadOutcome::Eof => return (false, true),
             }
         }
     }

@@ -225,6 +225,7 @@ pub(crate) trait LoopbackDemuxOps: Send {
     fn drain_ready(&mut self, max_bytes: usize) -> usize;
     fn read_ts(&mut self, buf: &mut TsBuf) -> Result<usize, TunerError>;
     fn wait_readable(&mut self, timeout: Duration) -> WaitReadable;
+    fn set_wake_fd(&mut self, _fd: i32) {}
 }
 
 /// Loopback CI adapter tuner: filters its own shared demux fd and sheds stale output on tune.
@@ -320,6 +321,10 @@ impl<D: LoopbackDemuxOps> Tuner for EnigmaDdciReader<D> {
         self.dev.wait_readable(timeout)
     }
 
+    fn set_wake_fd(&mut self, fd: i32) {
+        self.dev.set_wake_fd(fd);
+    }
+
     fn read(&mut self, buf: &mut TsBuf) -> Result<usize, TunerError> {
         self.dev.read_ts(buf)
     }
@@ -384,6 +389,7 @@ pub(crate) mod linux {
         file: File,
         scratch: Vec<u8>,
         partial: Vec<u8>,
+        wake_fd: Option<i32>,
     }
 
     impl LinuxLoopbackDemux {
@@ -392,6 +398,7 @@ pub(crate) mod linux {
                 file,
                 scratch: Vec::new(),
                 partial: Vec::new(),
+                wake_fd: None,
             }
         }
     }
@@ -463,8 +470,16 @@ pub(crate) mod linux {
         }
 
         fn wait_readable(&mut self, timeout: Duration) -> WaitReadable {
+            if let Some(wake) = self.wake_fd {
+                let ms = timeout.as_millis().min(i32::MAX as u128) as i32;
+                return ms_net::sys::poll_wait_readable_or_wake(self.file.as_raw_fd(), wake, ms);
+            }
             let ms = timeout.as_millis().min(20) as i32;
             ms_net::sys::poll_wait_readable(self.file.as_raw_fd(), ms)
+        }
+
+        fn set_wake_fd(&mut self, fd: i32) {
+            self.wake_fd = Some(fd);
         }
     }
 

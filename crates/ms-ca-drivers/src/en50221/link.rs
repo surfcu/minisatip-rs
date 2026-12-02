@@ -35,6 +35,10 @@ pub trait CaLink: Send {
     fn priority_pending(&mut self) -> bool {
         false
     }
+    /// Underlying OS fd for event-driven `poll(2)`, when backed by a kernel/socket fd.
+    fn raw_fd(&self) -> Option<i32> {
+        None
+    }
     fn sleep_ms(&mut self, ms: u32) {
         std::thread::sleep(std::time::Duration::from_millis(u64::from(ms)));
     }

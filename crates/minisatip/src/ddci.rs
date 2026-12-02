@@ -1190,6 +1190,7 @@ pub mod linux {
     pub struct DdciReader {
         file: File,
         scratch: Vec<u8>,
+        wake_fd: Option<i32>,
         #[cfg(test)]
         polls: Option<std::sync::Arc<std::sync::atomic::AtomicU64>>,
     }
@@ -1199,6 +1200,7 @@ pub mod linux {
             Self {
                 file,
                 scratch: Vec::new(),
+                wake_fd: None,
                 #[cfg(test)]
                 polls: None,
             }
@@ -1212,6 +1214,7 @@ pub mod linux {
             Self {
                 file,
                 scratch: Vec::new(),
+                wake_fd: None,
                 polls: Some(polls),
             }
         }
@@ -1230,10 +1233,18 @@ pub mod linux {
             SignalStatus::default()
         }
 
+        fn set_wake_fd(&mut self, fd: i32) {
+            self.wake_fd = Some(fd);
+        }
+
         fn wait_readable(&mut self, timeout: std::time::Duration) -> ms_tuner::WaitReadable {
             #[cfg(test)]
             if let Some(polls) = &self.polls {
                 polls.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            }
+            if let Some(wake) = self.wake_fd {
+                let ms = timeout.as_millis().min(i32::MAX as u128) as i32;
+                return ms_net::sys::poll_wait_readable_or_wake(self.file.as_raw_fd(), wake, ms);
             }
             let ms = timeout.as_millis().min(20) as i32;
             ms_net::sys::poll_wait_readable(self.file.as_raw_fd(), ms)

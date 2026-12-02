@@ -188,4 +188,13 @@ pub trait DvbDevice: SecDevice {
         let _ = (fds, timeout_ms);
         crate::WaitReadable::Unsupported
     }
+    /// Polls `fds` plus an optional command-wake fd; wake-only returns `TimedOut`.
+    fn poll_fds_with_wake(
+        &mut self,
+        fds: &[DemuxFd],
+        _wake_fd: Option<i32>,
+        timeout_ms: i32,
+    ) -> crate::WaitReadable {
+        self.poll_fds(fds, timeout_ms)
+    }
 }

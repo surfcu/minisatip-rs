@@ -651,6 +651,12 @@ pub trait Tuner {
     fn wait_readable(&mut self, _timeout: std::time::Duration) -> WaitReadable {
         WaitReadable::Unsupported
     }
+    /// Registers an optional command-wake fd so `wait_readable` can block longer.
+    fn set_wake_fd(&mut self, _fd: i32) {}
+    /// True when a partial `read()` already drained the source until `WouldBlock`.
+    fn drained_on_partial(&self) -> bool {
+        false
+    }
     /// Currently open `(pid, demux_fd)` pairs on the kernel demux, if backed by one.
     fn open_demux_fds(&self) -> Option<Vec<(u16, u32)>> {
         None

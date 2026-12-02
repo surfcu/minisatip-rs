@@ -578,6 +578,110 @@ fn poll_wait_events(fd: RawFd, events: libc::c_short, timeout_ms: i32) -> ms_tun
     ms_tuner::WaitReadable::Ready
 }
 
+/// Non-blocking Linux `eventfd(2)` used to wake a sleeping `poll(2)` thread.
+#[cfg(target_os = "linux")]
+pub struct WakeFd {
+    fd: RawFd,
+}
+
+#[cfg(target_os = "linux")]
+impl WakeFd {
+    pub fn new() -> io::Result<Self> {
+        // SAFETY: `eventfd(0, EFD_NONBLOCK | EFD_CLOEXEC)` takes no pointers.
+        let fd = unsafe { libc::eventfd(0, libc::EFD_NONBLOCK | libc::EFD_CLOEXEC) };
+        if fd < 0 {
+            return Err(io::Error::last_os_error());
+        }
+        Ok(Self { fd })
+    }
+
+    pub fn raw_fd(&self) -> RawFd {
+        self.fd
+    }
+
+    pub fn notify(&self) {
+        let one: u64 = 1;
+        // SAFETY: `self.fd` is an open eventfd and `&one` is an 8-byte buffer.
+        let _ = unsafe { libc::write(self.fd, (&one as *const u64).cast(), 8) };
+    }
+
+    pub fn drain(&self) {
+        let mut buf: u64 = 0;
+        // SAFETY: `self.fd` is a non-blocking eventfd and `&mut buf` is 8 bytes.
+        let _ = unsafe { libc::read(self.fd, (&mut buf as *mut u64).cast(), 8) };
+    }
+}
+
+#[cfg(target_os = "linux")]
+impl Drop for WakeFd {
+    fn drop(&mut self) {
+        // SAFETY: `self.fd` is owned exclusively by `WakeFd`.
+        unsafe {
+            libc::close(self.fd);
+        }
+    }
+}
+
+/// Polls `fd` for readability alongside a `wake_fd`; wake-only returns `TimedOut`.
+#[cfg(target_os = "linux")]
+pub fn poll_wait_readable_or_wake(
+    fd: RawFd,
+    wake_fd: RawFd,
+    timeout_ms: i32,
+) -> ms_tuner::WaitReadable {
+    let mut pfds = [
+        libc::pollfd {
+            fd,
+            events: libc::POLLIN,
+            revents: 0,
+        },
+        libc::pollfd {
+            fd: wake_fd,
+            events: libc::POLLIN,
+            revents: 0,
+        },
+    ];
+    // SAFETY: `pfds` is a valid 2-element `pollfd` array.
+    let rc = unsafe { libc::poll(pfds.as_mut_ptr(), 2, timeout_ms) };
+    if rc < 0 {
+        if io::Error::last_os_error().kind() == io::ErrorKind::Interrupted {
+            return ms_tuner::WaitReadable::TimedOut;
+        }
+        return ms_tuner::WaitReadable::ErrOrHup;
+    }
+    if rc == 0 {
+        return ms_tuner::WaitReadable::TimedOut;
+    }
+    if (pfds[0].revents & (libc::POLLERR | libc::POLLHUP | libc::POLLNVAL)) != 0 {
+        return ms_tuner::WaitReadable::ErrOrHup;
+    }
+    if (pfds[0].revents & libc::POLLIN) != 0 {
+        return ms_tuner::WaitReadable::Ready;
+    }
+    ms_tuner::WaitReadable::TimedOut
+}
+
+/// Polls `(fd, events)` pairs alongside `wake_fd`; returns `true` if any watched fd fired.
+#[cfg(target_os = "linux")]
+pub fn poll_fds_or_wake(fds: &[(RawFd, libc::c_short)], wake_fd: RawFd, timeout_ms: i32) -> bool {
+    let mut pfds = Vec::with_capacity(fds.len() + 1);
+    for &(fd, events) in fds {
+        pfds.push(libc::pollfd {
+            fd,
+            events,
+            revents: 0,
+        });
+    }
+    pfds.push(libc::pollfd {
+        fd: wake_fd,
+        events: libc::POLLIN,
+        revents: 0,
+    });
+    // SAFETY: `pfds` is a valid contiguous slice of `pollfd` structs.
+    let rc = unsafe { libc::poll(pfds.as_mut_ptr(), pfds.len() as libc::nfds_t, timeout_ms) };
+    rc > 0 && pfds[..fds.len()].iter().any(|p| p.revents != 0)
+}
+
 /// Sends connected-UDP datagrams via `sendmmsg(2)` without copying payloads.
 /// Returns `(msgs_sent, bytes_sent, optional_error)` for exact partial-send handling.
 #[cfg(target_os = "linux")]
@@ -702,5 +806,32 @@ mod tests {
         assert_eq!(&buf[..n1], b"HDR1payload-one");
         let n2 = recv.recv(&mut buf).unwrap();
         assert_eq!(&buf[..n2], b"HDR2payload-two");
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn wake_fd_interrupts_poll_immediately() {
+        use std::os::fd::AsRawFd;
+        use std::sync::Arc;
+        use std::time::Instant;
+
+        let (rx, _tx) = std::io::pipe().unwrap();
+        let wake = Arc::new(WakeFd::new().unwrap());
+        let w = Arc::clone(&wake);
+        let t = std::thread::spawn(move || {
+            std::thread::sleep(Duration::from_millis(15));
+            w.notify();
+        });
+        let started = Instant::now();
+        let res = poll_wait_readable_or_wake(rx.as_raw_fd(), wake.raw_fd(), 2000);
+        t.join().unwrap();
+        assert_eq!(res, ms_tuner::WaitReadable::TimedOut);
+        assert!(started.elapsed() < Duration::from_millis(250));
+        wake.drain();
+        assert!(!poll_fds_or_wake(
+            &[(rx.as_raw_fd(), libc::POLLIN)],
+            wake.raw_fd(),
+            5
+        ));
     }
 }

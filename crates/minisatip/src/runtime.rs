@@ -18,7 +18,7 @@ use std::time::{Duration, Instant, SystemTime};
 use ms_config::{DVB_CHARSET_LATIN1, DropEncrypted, Options};
 use ms_net::bandwidth::Bandwidth;
 use ms_net::bind::{BindOptions, resolve_bind_opts};
-use ms_net::dataplane::{AdapterHandle, Command, DataPlaneConfig, DataPlaneTuner};
+use ms_net::dataplane::{AdapterHandle, Command, DataPlaneConfig, DataPlaneTuner, EventWake};
 use ms_net::handler::{HandlerContext, StreamBackend, StreamType, handle_http, handle_rtsp};
 use ms_net::output::{OutputConfig, StreamOutput, UdpTarget};
 use ms_net::response::format_http_date;
@@ -55,10 +55,18 @@ use crate::sys;
 const READ_TIMEOUT: Duration = Duration::from_millis(100);
 /// `set_linux_socket_timeout`: 1 s 100 ms (socketworks.cpp:374-386, :560).
 const WRITE_TIMEOUT: Duration = Duration::from_millis(1100);
-const LOOP_TICK: Duration = Duration::from_millis(20);
+/// Control-loop idle tick matching C++ `SELECT_TIMEOUT` (socketworks.h:85).
+const LOOP_TICK: Duration = Duration::from_millis(100);
+/// Fast control-loop tick while DVBAPI sockets or deferred CA syncs are active.
+const FAST_TICK: Duration = Duration::from_millis(20);
 /// Poll interval while replies are waiting for the socket to drain.
 const PENDING_POLL: Duration = Duration::from_millis(2);
+#[cfg(target_os = "linux")]
+const ACCEPT_POLL: Duration = Duration::from_millis(1000);
+#[cfg(not(target_os = "linux"))]
 const ACCEPT_POLL: Duration = Duration::from_millis(200);
+#[cfg(target_os = "linux")]
+const CONN_IDLE_POLL_MS: i32 = 1000;
 /// `set_linux_socket_timeout`: 1 s 100 ms (socketworks.cpp:374-386).
 const SSDP_READ_TIMEOUT: Duration = Duration::from_millis(1100);
 const OUTPUT_FLUSH_TIMEOUT: Duration = Duration::from_millis(1100);
@@ -274,7 +282,14 @@ enum Inbound {
     Interleaved(u64),
     /// The connection socket closed; the descriptor is logged as `s->sock`.
     Closed(u64, i32),
+    /// Coalesced wakeup from a data-plane or CA worker thread.
+    Wake,
 }
+
+#[cfg(target_os = "linux")]
+type ShutdownWake = Option<Arc<ms_net::sys::WakeFd>>;
+#[cfg(not(target_os = "linux"))]
+type ShutdownWake = Option<()>;
 
 /// Bytes the main loop could not send without blocking.
 struct PendingReply {
@@ -338,6 +353,7 @@ struct Runtime {
     close_timeouts: HashMap<u64, i32>,
     pending_replies: HashMap<u64, PendingReply>,
     overflow_logged: HashSet<u64>,
+    event_wake: Option<EventWake>,
 }
 
 impl Runtime {
@@ -348,6 +364,7 @@ impl Runtime {
         bootid: i32,
         device_id: i32,
         identity: SharedIdentity,
+        event_wake: Option<EventWake>,
     ) -> Result<Self, String> {
         let mut scheduler = Scheduler::new();
         apply_enabled_adapters(&mut scheduler, opts);
@@ -376,10 +393,11 @@ impl Runtime {
                 .filter(|template| !template.is_empty());
             #[cfg(unix)]
             if let Some(template) = &replay_ca {
-                let dvbca = crate::dvbca::Dvbca::spawn(
+                let dvbca = crate::dvbca::Dvbca::spawn_with_wake(
                     ca.dvbca_settings(),
                     Box::new(crate::replay_ca::ReplayCaOpener::new(template.clone())),
                     Arc::new(ms_ca_drivers::en50221::SystemClock::default()),
+                    event_wake.clone(),
                 )
                 .map_err(|error| format!("cannot start the CA thread: {error}"))?;
                 ca.attach_dvbca(&mut scheduler, dvbca);
@@ -413,6 +431,7 @@ impl Runtime {
                     Box::new(tuner),
                     Some(Arc::clone(&bandwidth)),
                     ca.stages(aid),
+                    event_wake.clone(),
                 )?;
                 let bridge = DataPlaneTuner::from_handle(&handle);
                 scheduler.add_adapter(aid, adapter_config(), Box::new(bridge));
@@ -441,6 +460,7 @@ impl Runtime {
                     &mut handles,
                     Some(Arc::clone(&bandwidth)),
                     &mut ca,
+                    event_wake.clone(),
                 )?;
             }
             #[cfg(not(unix))]
@@ -468,10 +488,11 @@ impl Runtime {
                 ca.attach_ddci(&mut scheduler, hub.clone());
             }
             if !opts.disable_dvb {
-                let dvbca = crate::dvbca::Dvbca::spawn(
+                let dvbca = crate::dvbca::Dvbca::spawn_with_wake(
                     ca.dvbca_settings(),
                     Box::new(ms_ca_drivers::en50221::sys::DvbCaOpener),
                     Arc::new(ms_ca_drivers::en50221::SystemClock::default()),
+                    event_wake.clone(),
                 )
                 .map_err(|error| format!("cannot start the CA thread: {error}"))?;
                 ca.attach_dvbca(&mut scheduler, dvbca);
@@ -495,6 +516,7 @@ impl Runtime {
                 Some(Arc::clone(&bandwidth)),
                 &mut ca,
                 enigma_ddci,
+                event_wake.clone(),
             )?;
             if let Some(hub) = hub {
                 if !nodes.is_empty() {
@@ -506,6 +528,7 @@ impl Runtime {
                         &mut handles,
                         Some(Arc::clone(&bandwidth)),
                         &mut ca,
+                        event_wake.clone(),
                     )?;
                 }
                 if enigma_ddci {
@@ -516,6 +539,7 @@ impl Runtime {
                         &mut handles,
                         Some(Arc::clone(&bandwidth)),
                         &mut ca,
+                        event_wake.clone(),
                     )?;
                 }
             }
@@ -539,6 +563,7 @@ impl Runtime {
                 aid,
                 Some(Arc::clone(&bandwidth)),
                 ca.stages(aid),
+                event_wake.clone(),
             )?;
             let bridge = DataPlaneTuner::from_handle(&handle);
             scheduler.add_adapter(aid, satipc_adapter_config(&server), Box::new(bridge));
@@ -655,15 +680,23 @@ impl Runtime {
             close_timeouts: HashMap::new(),
             pending_replies: HashMap::new(),
             overflow_logged: HashSet::new(),
+            event_wake,
         })
     }
 
-    fn run(&mut self, receiver: &Receiver<Inbound>, shutdown: &AtomicBool) {
+    fn run(
+        &mut self,
+        receiver: &Receiver<Inbound>,
+        wake_pending: &AtomicBool,
+        shutdown: &AtomicBool,
+    ) {
         while !shutdown.load(Ordering::SeqCst) && !sys::shutdown_requested() {
-            let tick = if self.pending_replies.is_empty() {
-                LOOP_TICK
-            } else {
+            let tick = if !self.pending_replies.is_empty() {
                 PENDING_POLL
+            } else if self.ca.needs_fast_tick() {
+                FAST_TICK
+            } else {
+                LOOP_TICK
             };
             match receiver.recv_timeout(tick) {
                 Ok(Inbound::Opened(conn_id, state)) => {
@@ -691,18 +724,17 @@ impl Runtime {
                         }
                     }
                 }
-                Err(RecvTimeoutError::Timeout) => {}
+                Ok(Inbound::Wake) | Err(RecvTimeoutError::Timeout) => {}
                 Err(RecvTimeoutError::Disconnected) => break,
             }
+            // Clear before draining so events/notices queued during drain always re-arm Wake.
+            wake_pending.store(false, Ordering::SeqCst);
             self.flush_pending();
             self.expire_streams();
             ACTIVE_STREAMS.store(self.session.active_streams(), Ordering::Relaxed);
             self.drain_events();
             self.poll_satip_xml();
             self.ca.tick(self.session.scheduler_mut(), &self.handles);
-            let (ca, keys) = self.ca.web_state(self.session.scheduler());
-            self.session.set_web_ca(ca, keys);
-            self.session.set_web_decerr(self.ca.web_decerr());
         }
         // socketworks.cpp:1009-1010: `run_loop` is 0 once the loop exits.
         ms_log::log!("The main loop ended, run_loop = {}", 0);
@@ -722,6 +754,7 @@ impl Runtime {
             aid,
             Some(Arc::clone(&self.bandwidth)),
             stages,
+            self.event_wake.clone(),
         )?;
         let bridge = DataPlaneTuner::from_handle(&handle);
         self.session.scheduler_mut().add_adapter(
@@ -944,6 +977,9 @@ impl Runtime {
             let running = sys::now_seconds() - self.start_unix;
             self.session
                 .set_web_clock(sys::asctime_now(), sys::elapsed_string(running));
+            let (ca, keys) = self.ca.web_state(self.session.scheduler());
+            self.session.set_web_ca(ca, keys);
+            self.session.set_web_decerr(self.ca.web_decerr());
             let outputs: Vec<(i32, i32)> = self
                 .outputs
                 .iter()
@@ -1825,6 +1861,17 @@ pub fn run(opts: &Options) -> Result<(), String> {
         bind_dev: opts.bind_dev.clone(),
         output_buffer: opts.output_buffer,
     };
+    let (requests, receiver) = mpsc::channel();
+    let wake_pending = Arc::new(AtomicBool::new(false));
+    let event_wake: EventWake = {
+        let tx = requests.clone();
+        let pending = Arc::clone(&wake_pending);
+        Arc::new(move || {
+            if !pending.swap(true, Ordering::SeqCst) {
+                let _ = tx.send(Inbound::Wake);
+            }
+        })
+    };
     // C++ keeps these in `opts`: the SSDP thread and HTTP endpoints see the
     // same values, including a DEVICEID changed by conflict handling.
     let identity = SharedIdentity::new(uuid.clone(), device_id, bootid);
@@ -1835,10 +1882,14 @@ pub fn run(opts: &Options) -> Result<(), String> {
         bootid,
         device_id,
         identity.clone(),
+        Some(event_wake),
     )?;
 
-    let (requests, receiver) = mpsc::channel();
     let shutdown = Arc::new(AtomicBool::new(false));
+    #[cfg(target_os = "linux")]
+    let shutdown_wake: ShutdownWake = ms_net::sys::WakeFd::new().ok().map(Arc::new);
+    #[cfg(not(target_os = "linux"))]
+    let shutdown_wake: ShutdownWake = None;
     // A mutex rather than `AtomicU64`, which 32-bit MIPS does not provide.
     let next_id = Arc::new(Mutex::new(1_u64));
     let active_conns = Arc::new(AtomicUsize::new(0));
@@ -1849,6 +1900,7 @@ pub fn run(opts: &Options) -> Result<(), String> {
             "rtsp",
             requests.clone(),
             Arc::clone(&shutdown),
+            shutdown_wake.clone(),
             Arc::clone(&next_id),
             Arc::clone(&active_conns),
         )?,
@@ -1858,6 +1910,7 @@ pub fn run(opts: &Options) -> Result<(), String> {
             "http",
             requests.clone(),
             Arc::clone(&shutdown),
+            shutdown_wake.clone(),
             Arc::clone(&next_id),
             Arc::clone(&active_conns),
         )?,
@@ -1911,10 +1964,14 @@ pub fn run(opts: &Options) -> Result<(), String> {
     // minisatip.cpp:2018 writes the pid after initialisation; failures are
     // ignored (write_pid_file only checks fopen).
     sys::write_pid_file();
-    runtime.run(&receiver, &shutdown);
+    runtime.run(&receiver, &wake_pending, &shutdown);
     sys::remove_pid_file();
 
     shutdown.store(true, Ordering::SeqCst);
+    #[cfg(target_os = "linux")]
+    if let Some(wake) = &shutdown_wake {
+        wake.notify();
+    }
     drop(requests);
     for listener in listeners {
         listener.join_bounded(THREAD_JOIN_TIMEOUT);
@@ -2248,6 +2305,7 @@ fn spawn_replay_ddci(
     handles: &mut [Option<AdapterHandle>],
     bandwidth: Option<Arc<Bandwidth>>,
     ca: &mut CaRuntime,
+    event_wake: Option<EventWake>,
 ) -> Result<(), String> {
     let buffer = usize::try_from(opts.adapter_buffer)
         .ok()
@@ -2277,6 +2335,7 @@ fn spawn_replay_ddci(
             opts.emulate_pids_all,
             bandwidth.clone(),
             ca.ci_stages(aid),
+            event_wake.clone(),
         )?;
         handle.send(Command::KeepReading(true));
         let bridge = DataPlaneTuner::from_handle(&handle);
@@ -2432,6 +2491,7 @@ fn spawn_adapter(
     tuner: Box<dyn Tuner + Send>,
     bandwidth: Option<Arc<Bandwidth>>,
     stages: Vec<Box<dyn TsStage>>,
+    event_wake: Option<EventWake>,
 ) -> Result<AdapterHandle, String> {
     let buffer = usize::try_from(opts.adapter_buffer)
         .ok()
@@ -2445,9 +2505,11 @@ fn spawn_adapter(
         opts.emulate_pids_all,
         bandwidth,
         stages,
+        event_wake,
     )
 }
 
+#[allow(clippy::too_many_arguments)]
 fn spawn_adapter_with(
     aid: usize,
     tuner: Box<dyn Tuner + Send>,
@@ -2456,9 +2518,10 @@ fn spawn_adapter_with(
     emulate_pids_all: bool,
     bandwidth: Option<Arc<Bandwidth>>,
     stages: Vec<Box<dyn TsStage>>,
+    event_wake: Option<EventWake>,
 ) -> Result<AdapterHandle, String> {
     let adapter_id = i32::try_from(aid).map_err(|_| format!("adapter index {aid} out of range"))?;
-    AdapterHandle::spawn_with_stages(
+    AdapterHandle::spawn_with_stages_and_wake(
         tuner,
         DataPlaneConfig {
             adapter_id,
@@ -2468,6 +2531,7 @@ fn spawn_adapter_with(
         },
         bandwidth,
         stages,
+        event_wake,
     )
     .map_err(|error| format!("cannot start adapter {aid}: {error}"))
 }
@@ -2479,6 +2543,7 @@ fn spawn_satip(
     aid: usize,
     bandwidth: Option<Arc<Bandwidth>>,
     stages: Vec<Box<dyn TsStage>>,
+    event_wake: Option<EventWake>,
 ) -> Result<AdapterHandle, String> {
     let (strength, snr) = settings.signal_multipliers(aid);
     let config = SatipcConfig {
@@ -2508,6 +2573,7 @@ fn spawn_satip(
         settings.emulate_pids_all,
         bandwidth,
         stages,
+        event_wake,
     )
 }
 
@@ -2573,6 +2639,7 @@ fn spawn_dvb_adapters(
     bandwidth: Option<Arc<Bandwidth>>,
     ca: &mut CaRuntime,
     defer_dvbca: bool,
+    event_wake: Option<EventWake>,
 ) -> Result<Vec<ms_ca_drivers::en50221::AdapterInfo>, String> {
     if opts.disable_dvb {
         ms_log::log!("DVB device detection disabled");
@@ -2642,6 +2709,7 @@ fn spawn_dvb_adapters(
                         opts.emulate_pids_all,
                         bandwidth.clone(),
                         ca.stages(aid),
+                        event_wake.clone(),
                     )?;
                     let bridge = DataPlaneTuner::from_handle(&handle);
                     handles[aid] = Some(handle);
@@ -2696,6 +2764,7 @@ fn spawn_dvb_adapters(
 /// Opens each DDCI device as a CI adapter after the tuners (`find_ddci_adapter`,
 /// `ddci_open_device`, `ddci_post_init`).
 #[cfg(all(feature = "linux-dvb", target_os = "linux"))]
+#[allow(clippy::too_many_arguments)]
 fn spawn_ddci_adapters(
     opts: &Options,
     nodes: &[crate::ddci::linux::DdciNode],
@@ -2704,6 +2773,7 @@ fn spawn_ddci_adapters(
     handles: &mut [Option<AdapterHandle>],
     bandwidth: Option<Arc<Bandwidth>>,
     ca: &mut CaRuntime,
+    event_wake: Option<EventWake>,
 ) -> Result<(), String> {
     // `find_ddci_adapter` logs the index it starts allocating from.
     let next = first_free_adapter_slot(scheduler, handles).unwrap_or(MAX_ADAPTERS);
@@ -2748,6 +2818,7 @@ fn spawn_ddci_adapters(
             opts.emulate_pids_all,
             bandwidth.clone(),
             ca.ci_stages(aid),
+            event_wake.clone(),
         )?;
         // The CAM output is read without client streams (ddci_read_sec_data).
         handle.send(Command::KeepReading(true));
@@ -2779,6 +2850,7 @@ fn spawn_enigma_loopback_adapters(
     handles: &mut [Option<AdapterHandle>],
     bandwidth: Option<Arc<Bandwidth>>,
     ca: &mut CaRuntime,
+    event_wake: Option<EventWake>,
 ) -> Result<(), String> {
     let mut used_adapters = std::collections::BTreeSet::new();
     let mut disabled_adapters = std::collections::BTreeSet::new();
@@ -2846,6 +2918,7 @@ fn spawn_enigma_loopback_adapters(
             opts.emulate_pids_all,
             bandwidth.clone(),
             ca.ci_stages(cand.aid),
+            event_wake.clone(),
         )?;
         handle.send(Command::KeepReading(true));
         let bridge = DataPlaneTuner::from_handle(&handle);
@@ -3137,12 +3210,14 @@ impl Drop for ActiveConnGuard {
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 fn spawn_listener(
     listener: TcpListener,
     protocol: Protocol,
     name: &str,
     requests: Sender<Inbound>,
     shutdown: Arc<AtomicBool>,
+    shutdown_wake: ShutdownWake,
     next_id: Arc<Mutex<u64>>,
     active_conns: Arc<AtomicUsize>,
 ) -> Result<BoundedThread, String> {
@@ -3155,6 +3230,7 @@ fn spawn_listener(
             protocol,
             requests,
             shutdown,
+            shutdown_wake,
             next_id,
             active_conns,
         );
@@ -3174,6 +3250,7 @@ fn accept_loop(
     protocol: Protocol,
     requests: Sender<Inbound>,
     shutdown: Arc<AtomicBool>,
+    shutdown_wake: ShutdownWake,
     next_id: Arc<Mutex<u64>>,
     active_conns: Arc<AtomicUsize>,
 ) {
@@ -3199,11 +3276,14 @@ fn accept_loop(
                 };
                 let requests = requests.clone();
                 let shutdown = Arc::clone(&shutdown);
+                let wake = shutdown_wake.clone();
                 let spawn =
                     thread::Builder::new()
                         .name(format!("conn{conn_id}"))
                         .spawn(move || {
-                            serve_connection(stream, protocol, conn_id, requests, shutdown, guard)
+                            serve_connection(
+                                stream, protocol, conn_id, requests, shutdown, wake, guard,
+                            )
                         });
                 if spawn.is_err() {
                     // socketworks.cpp:556-558.
@@ -3216,10 +3296,18 @@ fn accept_loop(
             Err(error) if error.kind() == io::ErrorKind::WouldBlock => {
                 #[cfg(target_os = "linux")]
                 {
-                    let _ = ms_net::sys::poll_wait_readable(
-                        listener.as_raw_fd(),
-                        ACCEPT_POLL.as_millis() as i32,
-                    );
+                    if let Some(wake) = shutdown_wake.as_deref() {
+                        let _ = ms_net::sys::poll_wait_readable_or_wake(
+                            listener.as_raw_fd(),
+                            wake.raw_fd(),
+                            ACCEPT_POLL.as_millis() as i32,
+                        );
+                    } else {
+                        let _ = ms_net::sys::poll_wait_readable(
+                            listener.as_raw_fd(),
+                            ACCEPT_POLL.as_millis() as i32,
+                        );
+                    }
                 }
                 #[cfg(not(target_os = "linux"))]
                 thread::sleep(ACCEPT_POLL);
@@ -3243,8 +3331,11 @@ fn serve_connection(
     conn_id: u64,
     requests: Sender<Inbound>,
     shutdown: Arc<AtomicBool>,
+    shutdown_wake: ShutdownWake,
     _conn_guard: ActiveConnGuard,
 ) {
+    #[cfg(not(target_os = "linux"))]
+    let _ = &shutdown_wake;
     adopt_thread_name();
     // The logged `s->sock`; the number stays meaningful after the close.
     let fd = stream.as_raw_fd();
@@ -3270,6 +3361,24 @@ fn serve_connection(
     let mut reads = 0u64;
     let mut last_io = Instant::now();
     'read: while !shutdown.load(Ordering::SeqCst) {
+        #[cfg(target_os = "linux")]
+        {
+            let wait = if let Some(wake) = shutdown_wake.as_deref() {
+                ms_net::sys::poll_wait_readable_or_wake(fd, wake.raw_fd(), CONN_IDLE_POLL_MS)
+            } else {
+                ms_net::sys::poll_wait_readable(fd, READ_TIMEOUT.as_millis() as i32)
+            };
+            if wait == ms_tuner::WaitReadable::TimedOut {
+                if shutdown.load(Ordering::SeqCst) {
+                    break;
+                }
+                if conn_state.load(Ordering::Relaxed) == 0 && last_io.elapsed() >= IDLE_CONN_TIMEOUT
+                {
+                    break;
+                }
+                continue;
+            }
+        }
         match stream.read(&mut chunk) {
             Ok(0) => break,
             Ok(read) => {

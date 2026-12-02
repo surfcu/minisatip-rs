@@ -560,6 +560,14 @@ impl Tuner for TapReader {
         self.inner.wait_readable(timeout)
     }
 
+    fn set_wake_fd(&mut self, fd: i32) {
+        self.inner.set_wake_fd(fd);
+    }
+
+    fn drained_on_partial(&self) -> bool {
+        self.inner.drained_on_partial()
+    }
+
     fn open_demux_fds(&self) -> Option<Vec<(u16, u32)>> {
         self.inner.open_demux_fds()
     }

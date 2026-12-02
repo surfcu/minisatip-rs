@@ -119,6 +119,10 @@ impl CaLink for DvbCaLink {
         self.poll(0).map(|(_, pri)| pri).unwrap_or(false)
     }
 
+    fn raw_fd(&self) -> Option<i32> {
+        Some(self.fd.as_raw_fd())
+    }
+
     fn reset(&mut self) -> io::Result<()> {
         let mut info = CaSlotInfo::default();
         // SAFETY: CA_RESET takes no argument; the zeroed struct pointer mirrors ca_slot_reset.

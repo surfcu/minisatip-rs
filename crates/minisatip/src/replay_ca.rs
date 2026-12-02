@@ -84,6 +84,10 @@ impl CaLink for ReplayCaLink {
             flags: CA_CI_MODULE_PRESENT | CA_CI_MODULE_READY,
         })
     }
+
+    fn raw_fd(&self) -> Option<i32> {
+        Some(self.sock.as_raw_fd())
+    }
 }
 
 /// Splits comma-separated `MINISATIP_REPLAY_DDCI` socket paths.
