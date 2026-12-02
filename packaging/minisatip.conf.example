@@ -1,0 +1,45 @@
+# Example configuration file for minisatip-rs (--config /etc/minisatip.conf).
+#
+# Syntax:
+#   - Keys match long CLI option names ('_' is accepted as '-', leading '--' optional).
+#   - Blank lines, '#' / ';' comments, and optional [section] headers are supported.
+#   - Quote values containing spaces or '#' / ';' with "..." or '...'.
+#   - Explicit CLI flags always override values loaded from this file.
+
+[minisatip]
+foreground = true
+document-root = /usr/local/share/minisatip/html
+http-port = 8080
+rtsp-port = 554
+# bind = 192.168.1.10
+# bind-http = 192.168.1.10
+# disable-ssdp = false
+# name-app = "minisatip"
+# log = general,pmt,ca,ddci
+
+[tuners]
+# enable-adapters = 0-7
+# diseqc = *:*1-0
+# lnb = *:9750-10600-11700
+# unicable = 0:0-1210
+# slave = 2-7:0
+# adapter-timeout = *:30
+# delsys = 0:dvbs2
+
+[ca]
+# ca-channels = 8:**2
+# ci = 8
+# ci-plus = off
+# ci-plus-certs = /etc/ssl/certs
+# ca-balance = slots
+# ca-lazy-leave = 5
+# ca-rejoin-debounce = 500
+# cam-recovery = 60
+# cam-recovery-reset = false
+# dvbapi = 192.168.1.20:9000
+
+[satip]
+# disable-dvb = false
+# satip-tcp = true
+# satip-servers = dvbs2:192.168.1.30:554
+# enigma-ddci = false

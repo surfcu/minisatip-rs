@@ -210,6 +210,7 @@ jobs:
             help_out="$("$binary" --help || true)"
             grep -q -- "--ci-plus" <<< "$help_out"
             grep -q -- "--ci-plus-certs" <<< "$help_out"
+            grep -q -- "--config" <<< "$help_out"
             if [ "${{ matrix.variant }}" = "ci-plus" ]; then
               grep -q -- "--ci-plus-recovery" <<< "$help_out"
               grep -q -- "--log-remote" <<< "$help_out"
@@ -327,10 +328,14 @@ jobs:
           Static musl Linux release binaries for \`minisatip-rs\` (\`${RELEASE_TAG}\`).
 
           ### Variants
-          - **Standard (\`minisatip-rs-${RELEASE_TAG}-<target>.tar.gz\`):** Zero-dependency static musl binary (\`< 3 MiB\` stripped) with Linux DVB, SAT>IP client, DDCI, plain CI, Enigma2 (including opt-in \`--enigma-ddci\`), and opt-in CAM recovery/policy flags.
+          - **Standard (\`minisatip-rs-${RELEASE_TAG}-<target>.tar.gz\`):** Zero-dependency static musl binary (\`< 3 MiB\` stripped) with Linux DVB, SAT>IP client, DDCI, plain CI, Enigma2 (including opt-in \`--enigma-ddci\`), \`--config <file>\`, \`GET /mmi.json\`, Prometheus \`GET /metrics\`, and opt-in CAM recovery/policy flags.
           - **CI+ + Diagnostics (\`minisatip-rs-${RELEASE_TAG}-<target>-ci-plus.tar.gz\`):** Static musl binary built with \`ci-plus-vendored,diag-log\` (statically linked OpenSSL). Supports runtime \`--ci-plus auto|off|<slots>\` and \`--ci-plus-certs <dir>\`, so the same binary can run in plain CI (\`--ci-plus off\`) or CI+ mode.
 
-          Each archive contains \`minisatip\`, \`html/\`, \`packaging/minisatip-rs.service\`, \`README.md\`, and \`LICENSE\`.
+          Each archive contains \`minisatip\`, \`html/\`, \`packaging/minisatip-rs.service\`, \`packaging/minisatip.conf.example\`, \`README.md\`, and \`LICENSE\`.
+
+          ### Hardware Validation Status
+          - **Validated on real hardware:** Linux DVB-S2 (8-tuner 7-day soak + tvheadend), DuoFlex CI DDCI in plain-CI mode (\`-c 8:**2\`, 0 steady-state decrypt/CC errors), and Enigma2 \`armv7\` FTA / \`pids=all\`. CI+ (\`-ci-plus\` builds) has been validated on a single CI+ CAM and remains experimental pending broader CAM testing.
+          - **Unit / fake-peer tested only (not yet validated on real hardware):** Multi-CAM (\`--ca-balance\`), DVBAPI/OSCam, SAT>IP client, Unicable/JESS, hardware descrambler, and Enigma2 CI / \`--enigma-ddci\`. Netceiver is parked and not compiled into release binaries.
 
           ### Verify downloads
           \`\`\`sh

@@ -105,12 +105,17 @@ class PackageReleaseTest(unittest.TestCase):
                 self.assertIn(f"{prefix}/minisatip", members)
                 self.assertIn(f"{prefix}/html/status.html", members)
                 self.assertIn(f"{prefix}/packaging/minisatip-rs.service", members)
+                self.assertIn(f"{prefix}/packaging/minisatip.conf.example", members)
                 self.assertIn(f"{prefix}/README.md", members)
                 self.assertIn(f"{prefix}/LICENSE", members)
                 self.assertEqual(members[f"{prefix}/minisatip"].mode & 0o777, 0o755)
                 self.assertEqual(members[f"{prefix}/html/status.html"].mode & 0o777, 0o644)
                 self.assertEqual(
                     members[f"{prefix}/packaging/minisatip-rs.service"].mode & 0o777,
+                    0o644,
+                )
+                self.assertEqual(
+                    members[f"{prefix}/packaging/minisatip.conf.example"].mode & 0o777,
                     0o644,
                 )
                 for member in members.values():
@@ -214,6 +219,10 @@ class PackageReleaseTest(unittest.TestCase):
         unit = (REPO_ROOT / "packaging" / "minisatip-rs.service").read_text(encoding="utf-8")
         for needle in ("[Unit]", "[Service]", "[Install]", "ExecStart=/usr/local/bin/minisatip"):
             self.assertIn(needle, unit)
+
+        sample_conf = (REPO_ROOT / "packaging" / "minisatip.conf.example").read_text(encoding="utf-8")
+        for needle in ("[minisatip]", "foreground = true", "http-port = 8080", "rtsp-port = 554"):
+            self.assertIn(needle, sample_conf)
 
         workflow = (REPO_ROOT / ".github" / "workflows" / "release.yml").read_text(encoding="utf-8")
         for needle in (

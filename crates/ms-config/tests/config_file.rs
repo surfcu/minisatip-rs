@@ -283,3 +283,27 @@ fn feature_gated_and_oversized_configs_fail_cleanly() {
             if message.contains("byte limit")
     ));
 }
+
+#[test]
+fn bundled_example_config_file_parses_cleanly() {
+    let example =
+        PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../packaging/minisatip.conf.example");
+    let outcome = parse_args(&argv(&["--config", example.to_str().expect("utf8 path")]));
+    assert!(
+        outcome.error.is_none(),
+        "example config failed: {:?}",
+        outcome.error
+    );
+    assert!(
+        outcome.warnings.is_empty(),
+        "example config warnings: {:?}",
+        outcome.warnings
+    );
+    assert_eq!(outcome.options.daemon, 0);
+    assert_eq!(outcome.options.http_port, 8080);
+    assert_eq!(outcome.options.rtsp_port, 554);
+    assert_eq!(
+        outcome.options.document_root,
+        "/usr/local/share/minisatip/html"
+    );
+}

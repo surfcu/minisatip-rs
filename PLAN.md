@@ -501,8 +501,24 @@ Unvalidated rows must be called out in release notes.
 
 - **Current milestone:** M9 complete (all exit criteria met: 16/16 C++ test suites ported, 25/25
   differential harness parity, 7-day soak, C++ CPU/RSS/decerr benchmarks); M10 improvements done
-  (`DEV-303`–`DEV-307`, data-plane CPU & lazy-memory optimization) ahead of the
+  (`DEV-303`–`DEV-311`, upstream `#1580`/`#1584`/`#1585`/`#1586` sync, data-plane CPU & lazy-memory
+  optimization, 7-target static `musl` release pipeline, cutting `v0.2.0-rc.1`) ahead of the
   upstream-vs-separate decision.
+- **Last session (2026-12-02/03, upstream sync `#1580`–`#1586`, release packaging, M10 ops endpoints & config, `v0.2.0-rc.1`):** merged & pushed to `origin/main` (`af35a13`..`0165d33`):
+  - Synced upstream `catalinii/minisatip` bugfixes (`490b1c4`, `DEV-308`): `#1580` (all-PID CC sum),
+    `#1584` (CI+ `verify_cb`), `#1585` (`-c`/`-B`/DDCI bounds), and `#1586` (`CaSink::close_dev`
+    per-CA `tables_close_device` dispatch across `Scheduler`, `PolicySink`, `Offering`, `HwSink`,
+    `DvbcaSink`, and `DdciSink`).
+  - Added automated multi-arch release packaging (`.github/workflows/release.yml`,
+    `scripts/package-release.sh`, `packaging/minisatip-rs.service`,
+    `packaging/minisatip.conf.example`, `Cross.toml` `mipsel` static unwind shim), verified 7/7
+    green on GitHub Actions (`x86_64`, `armv7`, `aarch64`, `mipsel` standard `< 3 MiB` + 3×
+    `ci-plus-vendored,diag-log`).
+  - Fixed flaky CI `smoke.rs` `interleaved_teardown_is_answered` test (`5eeca90`, 30/30 stress pass).
+  - Shipped structured `GET /mmi.json` (`DEV-309`), zero-dependency Prometheus `GET /metrics`
+    (`DEV-310`), and `--config <file>` INI/key-value config loader (`DEV-311`), overhauled
+    `README.md` with current status and full usage guide, and bumped workspace version to
+    `0.2.0-rc.1` for the first prerelease tag.
 - **Deployed (2026-10-24, updated 2026-12-02):** minisatip-rs replaces the C++ build on both boxes.
   - Main box (`x86_64`): running `d54f459` (`ci-plus-vendored,diag-log`, `6.82 MiB`, SHA-256
     `caa0b9ba`, `--ci-plus 8`) for a 24h CI+ test before switching to `--ci-plus off` (rollback

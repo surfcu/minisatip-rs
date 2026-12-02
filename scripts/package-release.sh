@@ -145,7 +145,8 @@ cmd_bundle() {
     find "${root}/html" -type f -exec chmod 0644 {} +
 
     cp "${REPO_ROOT}/packaging/minisatip-rs.service" "${root}/packaging/minisatip-rs.service"
-    chmod 0644 "${root}/packaging/minisatip-rs.service"
+    cp "${REPO_ROOT}/packaging/minisatip.conf.example" "${root}/packaging/minisatip.conf.example"
+    chmod 0644 "${root}/packaging/minisatip-rs.service" "${root}/packaging/minisatip.conf.example"
 
     cp "${REPO_ROOT}/README.md" "${root}/README.md"
     cp "${REPO_ROOT}/LICENSE" "${root}/LICENSE"

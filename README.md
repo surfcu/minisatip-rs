@@ -143,15 +143,17 @@ minisatip --config /etc/minisatip.conf -x 9090 --ci-plus 8
 
 ### Running with systemd
 
-Release bundles include [`packaging/minisatip-rs.service`](packaging/minisatip-rs.service):
+Release bundles include [`packaging/minisatip-rs.service`](packaging/minisatip-rs.service)
+and [`packaging/minisatip.conf.example`](packaging/minisatip.conf.example):
 
 ```sh
 sudo install -m 0755 minisatip /usr/local/bin/minisatip
 sudo mkdir -p /usr/local/share/minisatip
 sudo cp -r html /usr/local/share/minisatip/
-sudo install -m 0644 minisatip-rs.service /etc/systemd/system/minisatip-rs.service
+sudo install -m 0644 packaging/minisatip-rs.service /etc/systemd/system/minisatip-rs.service
+sudo install -m 0644 packaging/minisatip.conf.example /etc/minisatip.conf
 
-# Pass flags or point at a config file in /etc/default/minisatip-rs
+# Pass flags or point at /etc/minisatip.conf in /etc/default/minisatip-rs
 echo 'MINISATIP_OPTS="--config /etc/minisatip.conf"' | sudo tee /etc/default/minisatip-rs
 
 sudo systemctl daemon-reload
@@ -455,13 +457,14 @@ ceiling on standard builds, and publishes `.tar.gz` bundles with `SHA256SUMS`:
   `x86_64-unknown-linux-musl`, `armv7-unknown-linux-musleabihf`, and
   `aarch64-unknown-linux-musl`.
 
-Each bundle contains `minisatip`, `html/`, `minisatip-rs.service`, `README.md`, and
-`LICENSE`. Dry-run builds can be triggered via `workflow_dispatch`, or packaged
-locally with `scripts/package-release.sh`:
+Each bundle contains `minisatip`, `html/`, `packaging/minisatip-rs.service`,
+`packaging/minisatip.conf.example`, `README.md`, and `LICENSE`. Dry-run builds can
+be triggered via `workflow_dispatch`, or packaged locally with
+`scripts/package-release.sh`:
 
 ```sh
 scripts/package-release.sh bundle \
-  --version v0.1.1 \
+  --version v0.2.0-rc.1 \
   --target x86_64-unknown-linux-musl \
   --binary target/x86_64-unknown-linux-musl/release/minisatip \
   --out dist \
