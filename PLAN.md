@@ -404,15 +404,15 @@ Each milestone lists exit criteria. Tick only when all criteria hold.
 
 | Feature | Validated on | How |
 |---|---|---|
-| Linux DVB, 8 tuners | user's box | real: FTA through tvheadend (2026-10-22) |
-| DDCI, 1 CAM | user's box | real: a CI+ CAM in plain-CI mode on a DuoFlex CI, `-c 8:**2`, 3 channels through tvheadend without glitches (2026-10-22) |
+| Linux DVB, 8 tuners | user's box | real: FTA/scrambled through tvheadend; 7-day M9 soak passed (`2c7ccbd`), now running `f2eb487` |
+| DDCI, 1 CAM | user's box | real: a CI+ CAM in plain-CI mode on a DuoFlex CI, `-c 8:**2`, 7-day soak + `DEV-304` idle-edge writer + `decerr.py` benchmark (`docs/benchmarks-m9.md`: 0 steady-state decrypt errors, 0 CC errors, 4.23% CPU on 2× HD DDCI) |
 | CI+ CAM in CI-compatible mode | user's box | real: the same CI+ CAM on a DuoFlex CI |
-| Multi-CAM | — | fake CAM only |
-| DVBAPI / oscam | — | fake oscam only; no oscam on the box |
+| Multi-CAM | — | fake CAM only (`--ca-balance` unit tests) |
+| DVBAPI / oscam | — | fake oscam only (scenarios 16–18); no oscam on the box |
 | Unicable/JESS | — | tests + external testers |
-| CI+ | — | external testers |
-| SAT>IP client | TBD | real server if available |
-| Enigma2 (armv7, demux mode 3, `-k`) | user's enigma2 box | real: FTA and pids=all over HTTP (2026-10-23/24); CI routing untested (no CAM in that box) |
+| CI+ | user's box (once) + external testers | real (2026-10-24, `ci-plus-vendored`) + unit tests; experimental until broader external validation |
+| SAT>IP client | TBD | unit tests + real server if available |
+| Enigma2 (armv7, demux mode 3, `-k`) | user's enigma2 box | real: 7-day soak (323/323 FTA streams, 11.1 MiB flat RSS), now running `f2eb487`; live CI routing and opt-in `--enigma-ddci` (`#1527`, `DEV-306`) untested (no CAM in that box) |
 | Netceiver (parked), hw descrambler | — | tests only |
 
 Unvalidated rows must be called out in release notes.
@@ -473,15 +473,16 @@ Unvalidated rows must be called out in release notes.
 
 ## Status
 
-- **Current milestone:** M9 (parity hardening). M0–M8 items are in place; the open exit
-  criteria are listed below.
+- **Current milestone:** M9 complete on user hardware (7-day soak + C++ comparison benchmarks +
+  25/25 harness parity); M10 improvements in progress (`DEV-303`–`DEV-306`, data-plane CPU
+  optimization) ahead of the upstream-vs-separate decision.
 - **Deployed (2026-10-24, updated 2026-12-02):** minisatip-rs replaces the C++ build on both boxes.
-  - Both boxes are live-running `rs/dataplane-cpu-opt` (`f74d980`, `diag-log`, combining `aebb474`
-    `DEV-304` + `DEV-305` + hot-path CPU optimizations): main box (`x86_64`, `2.24 MiB`, rollback
-    `aebb474` / `2c7ccbd`) and enigma2 box (`armv7`, `1.96 MiB`, `-E`, no CAM, rollback
-    `2c7ccbd`).
+  - Both boxes are live-running `main` (`f2eb487`, `diag-log`, pushed to `origin/main`): main box
+    (`x86_64`, `2.28 MiB`, SHA-256 `794b504b`, rollback `f74d980` / `aebb474` / `2c7ccbd`) and
+    enigma2 box (`armv7`, `2.00 MiB`, SHA-256 `c4f706a9`, `-E`, no CAM, rollback `pre-f2eb487` /
+    `pre-f74d980` / `pre-2c7ccbd`).
   - Logs from both boxes and tvheadend go to a central Loki/Grafana host.
-- **Last session (2026-12-01/02, post-soak audit, GPL 2.0 switch, `#36` Phase C, `#1558`, `DEV-303`–`DEV-306`, M9 benchmarks, data-plane CPU opt, `#1527`):** local branch stack through `rs/enigma-ddci` (stacked on `main` `2c7ccbd`):
+- **Last session (2026-12-01/02, post-soak audit, GPL 2.0 switch, `#36` Phase C, `#1558`, `DEV-303`–`DEV-306`, M9 benchmarks, data-plane CPU opt, `#1527`, M10 review):** merged & pushed to `origin/main` (`6580030..f2eb487`):
   - Audited and marked the M9 7-day standard-mix soak complete on `main` (`2c7ccbd`, 7.89 wall days
     across both boxes; 0 panics, 0 software restarts, 0 `minisatip-rs` error/warn lines, 0/72,386
     leaked idle PIDs/FDs, 0 `#63` CAM locks, 0/64,952 zero-EMM windows; see "Soak").
@@ -734,7 +735,8 @@ Unvalidated rows must be called out in release notes.
   path already matched C++); CI checks it without linking. Netceiver is parked
   (§3): the binary is built without it, so `-n` is unknown as in C++.
 - **Next:**
-  - Push the verified, privacy-clean local `main` stack once ready; deploy post-review build when desired.
+  - Decide on upstream proposal vs separate project (M10 exit gate) and evaluate remaining
+    post-parity backlog items (Prometheus metrics, typed config, JSON status API).
   - Second CI (adapter 9) once a CAM is in; test the enigma2 CI routing / `--enigma-ddci` once a
     CAM is in an enigma2 box.
 - **Blockers:** no SAT>IP server (M8 exit).

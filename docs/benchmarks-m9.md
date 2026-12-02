@@ -2,28 +2,31 @@
 
 Measured on **2026-12-02** against the C++ reference baseline (`catalinii/minisatip`
 `v2.0.168~28dfd78`) on real DVB/DDCI hardware (the main box and the enigma2 box) and local
-static `musl` cross-builds (`bb92718` baseline and `rs/dataplane-cpu-opt` post-optimization).
+static `musl` cross-builds (pre-optimization `2a71738` baseline, `ca186fd` post-optimization, and
+merged `main` `f2eb487`).
 
 ## 1. Binary Size Comparison (`PLAN.md` §2.5 `< 3 MB` target)
 
 Rust `[profile.release]` uses `opt-level = "z"`, `lto = true`, `codegen-units = 1`,
 `panic = "abort"`, `strip = true`, producing fully self-contained static `musl` executables
-with zero shared-library runtime dependencies. Starting with `rs/dataplane-cpu-opt`, the four
-hot packet-processing crates (`ms-ts`, `ms-tuner`, `ms-ca-drivers`, `ms-net`) use per-package
+with zero shared-library runtime dependencies. Starting with `ca186fd`, the four hot
+packet-processing crates (`ms-ts`, `ms-tuner`, `ms-ca-drivers`, `ms-net`) use per-package
 `opt-level = 2` while the rest of the workspace remains at `opt-level = "z"`.
 
 | Build | Target / Link | Stripped Size | Unstripped Size | Notes |
 |---|---|---:|---:|---|
-| Rust `bb92718` (default) | `x86_64-unknown-linux-musl` (static-pie) | **2,032,728 B (1.94 MiB)** | — | Self-contained (`< 3 MB` pass) |
-| Rust `bb92718` (`diag-log`) | `x86_64-unknown-linux-musl` (static-pie) | **2,139,512 B (2.04 MiB)** | — | +104 KiB for diagnostics (`< 3 MB` pass) |
-| Rust `bb92718` (default) | `armv7-unknown-linux-musleabihf` (static) | **1,725,884 B (1.65 MiB)** | — | Self-contained (`< 3 MB` pass) |
-| Rust `bb92718` (`diag-log`) | `armv7-unknown-linux-musleabihf` (static) | **1,817,684 B (1.73 MiB)** | — | +90 KiB (`< 3 MB` pass) |
-| Rust `bb92718` (default) | `aarch64-unknown-linux-musl` (static) | **1,668,152 B (1.59 MiB)** | — | Self-contained (`< 3 MB` pass) |
-| Rust `bb92718` (`diag-log`) | `aarch64-unknown-linux-musl` (static) | **1,751,600 B (1.67 MiB)** | — | +81 KiB (`< 3 MB` pass) |
-| Rust `rs/dataplane-cpu-opt` (default) | `x86_64-unknown-linux-musl` (static-pie) | **2,221,144 B (2.12 MiB)** | — | +184 KiB with hot-crate `opt-level = 2` (`< 3 MB` pass) |
-| Rust `rs/dataplane-cpu-opt` (`diag-log`) | `x86_64-unknown-linux-musl` (static-pie) | **2,344,312 B (2.24 MiB)** | — | +200 KiB (`< 3 MB` pass) |
-| Rust `rs/dataplane-cpu-opt` (`diag-log`) | `armv7-unknown-linux-musleabihf` (static) | **2,053,516 B (1.96 MiB)** | — | +230 KiB (`< 3 MB` pass) |
-| Rust `rs/dataplane-cpu-opt` (`diag-log`) | `aarch64-unknown-linux-musl` (static) | **1,951,024 B (1.86 MiB)** | — | +195 KiB (`< 3 MB` pass) |
+| Rust `2a71738` (default) | `x86_64-unknown-linux-musl` (static-pie) | **2,032,728 B (1.94 MiB)** | — | Self-contained (`< 3 MB` pass) |
+| Rust `2a71738` (`diag-log`) | `x86_64-unknown-linux-musl` (static-pie) | **2,139,512 B (2.04 MiB)** | — | +104 KiB for diagnostics (`< 3 MB` pass) |
+| Rust `2a71738` (default) | `armv7-unknown-linux-musleabihf` (static) | **1,725,884 B (1.65 MiB)** | — | Self-contained (`< 3 MB` pass) |
+| Rust `2a71738` (`diag-log`) | `armv7-unknown-linux-musleabihf` (static) | **1,817,684 B (1.73 MiB)** | — | +90 KiB (`< 3 MB` pass) |
+| Rust `2a71738` (default) | `aarch64-unknown-linux-musl` (static) | **1,668,152 B (1.59 MiB)** | — | Self-contained (`< 3 MB` pass) |
+| Rust `2a71738` (`diag-log`) | `aarch64-unknown-linux-musl` (static) | **1,751,600 B (1.67 MiB)** | — | +81 KiB (`< 3 MB` pass) |
+| Rust `ca186fd` (default) | `x86_64-unknown-linux-musl` (static-pie) | **2,221,144 B (2.12 MiB)** | — | +184 KiB with hot-crate `opt-level = 2` (`< 3 MB` pass) |
+| Rust `ca186fd` (`diag-log`) | `x86_64-unknown-linux-musl` (static-pie) | **2,344,312 B (2.24 MiB)** | — | +200 KiB (`< 3 MB` pass) |
+| Rust `ca186fd` (`diag-log`) | `armv7-unknown-linux-musleabihf` (static) | **2,053,516 B (1.96 MiB)** | — | +230 KiB (`< 3 MB` pass) |
+| Rust `ca186fd` (`diag-log`) | `aarch64-unknown-linux-musl` (static) | **1,951,024 B (1.86 MiB)** | — | +195 KiB (`< 3 MB` pass) |
+| Rust `f2eb487` (`diag-log`) | `x86_64-unknown-linux-musl` (static-pie) | **2,389,368 B (2.28 MiB)** | — | Includes `#1527` `--enigma-ddci` + M10 review fixes (`< 3 MB` pass) |
+| Rust `f2eb487` (`diag-log`) | `armv7-unknown-linux-musleabihf` (static) | **2,092,340 B (2.00 MiB)** | — | Includes `#1527` `--enigma-ddci` + M10 review fixes (`< 3 MB` pass) |
 | C++ `v2.0.168~28dfd78` (main box) | `x86_64-linux-gnu` (dynamic) | **649,104 B (634 KiB)** | 7,521,800 B (7.17 MiB) | Dynamically linked: `libcrypto.so.3`, `libsrt.so.1.5`, `libstdc++.so.6`, `libc.so.6`, `libz`, `libzstd`, `libm`, `libgcc_s` |
 | C++ `28dfd78` (harness build) | `x86_64-linux-gnu` (dynamic) | **680,048 B (664 KiB)** | 765,848 B (748 KiB) | Built with `scripts/build-cpp-reference.sh` |
 | C++ (enigma2 box) | `armv7-linux-gnu` (static) | — | 12,296,376 B (11.73 MiB) | Deployed unstripped static binary on Enigma2 box (`strip` absent on device) |
@@ -54,7 +57,7 @@ with matching CLI flags (`-f -c "8:**2" -d *:*1-0 -R /usr/src/minisatip/html -l 
 C++ additionally passed `-C 8` to force plain CI matching Rust's `DEV-151` default). A separate
 90 s Phase 1 run captured deployed production `diag-log` + `--ddci-capture` overhead.
 
-| Metric | C++ `v2.0.168~28dfd78` (Phase 3, 180 s) | Rust `aebb474` parity flags (Phase 2, 180 s) | Rust `rs/dataplane-cpu-opt` parity flags (Phase 4, 180 s) | Rust `aebb474` deployed `diag-log` + `--ddci-capture` (Phase 1, 89 s) |
+| Metric | C++ `v2.0.168~28dfd78` (Phase 3, 180 s) | Rust `7ceeb4e` parity flags (Phase 2, 180 s) | Rust `ca186fd` parity flags (Phase 4, 180 s) | Rust `7ceeb4e` deployed `diag-log` + `--ddci-capture` (Phase 1, 89 s) |
 |---|---:|---:|---:|---:|
 | **Partner stream bitrate** | 9.96 Mbps | 11.22 Mbps | 9.58 Mbps | 9.73 Mbps |
 | **Total CPU (% of 1 vCPU)** | **2.23%** | 16.09% | **4.23%** (`−73.7%` / `3.80×`) | 16.23% |
@@ -82,7 +85,7 @@ C++ additionally passed `-C 8` to force plain CI matching Rust's `DEV-151` defau
    - On baseline `aebb474`, a 5 s read-only user/kernel split confirmed the load was **~65–75%
      userspace** (`AD2` single stream: `1.80%` user / `1.00%` sys, `172.7 VCS/s`; `AD8`: `0.60%`
      user / `0.20%` sys; `CI_wr_8`: `0.00%` user / `0.20%` sys).
-   - After the 7 hot-path fixes in `rs/dataplane-cpu-opt` (Section 4 below), total CPU dropped
+   - After the 7 hot-path fixes in `ca186fd` (Section 4 below), total CPU dropped
      from **16.09% → 4.23%** (**−73.7% / 3.80×**): active DDCI tuner threads dropped **5.58×**
      (`6.36% → 1.14%`) and **4.44×** (`4.79% → 1.08%`), the 20 Mbps CI reader `AD8` dropped
      **8.65×** (`3.20% → 0.37%`), and `CI_wr_8` dropped to **0.28%**.
@@ -135,9 +138,9 @@ rs-aebb474-diag 8       45      45**            1.000**       7546 1**      90.9
 | Phase | Total TS Packets | Clear ES Packets | Scrambled Before Clear | Scrambled After Clear | CC Errors After Clear | Time to Clear |
 |---|---:|---:|---:|---:|---:|---:|
 | C++ `v2.0.168~28dfd78` (Phase 3, 180 s) | 1,197,774 | 1,191,830 | **0** | **0** | **0** | 1.342 s |
-| Rust `aebb474` parity flags (Phase 2, 180 s) | 1,342,790 | 1,336,869 | **0** | **0** | **0** | 1.718 s |
-| Rust `rs/dataplane-cpu-opt` parity flags (Phase 4, 180 s) | 1,147,228 | 1,141,311 | **0** | **0** | **0** | 1.460 s |
-| Rust `aebb474` `diag-log` (Phase 1, 89 s) | 575,880 | 572,930 | **0** | **0** | **0** | 1.030 s |
+| Rust `7ceeb4e` parity flags (Phase 2, 180 s) | 1,342,790 | 1,336,869 | **0** | **0** | **0** | 1.718 s |
+| Rust `ca186fd` parity flags (Phase 4, 180 s) | 1,147,228 | 1,141,311 | **0** | **0** | **0** | 1.460 s |
+| Rust `7ceeb4e` `diag-log` (Phase 1, 89 s) | 575,880 | 572,930 | **0** | **0** | **0** | 1.030 s |
 
 **Result:** Exact steady-state decrypt-error and stream-integrity parity with C++ `v2.0.168~28dfd78`
 (**0** scrambled packets after clear, **0** CC errors across 3.05 M Rust ES packets vs 1.19 M C++
@@ -145,7 +148,7 @@ ES packets, **0.000** steady-state `decerr` share on all builds).
 
 ---
 
-## 4. Data-Plane CPU Optimization Summary (`rs/dataplane-cpu-opt`)
+## 4. Data-Plane CPU Optimization Summary (`ca186fd`)
 
 Seven hot-path changes closed the active-adapter userspace gap with zero behavioral changes
 (verified by 25/25 `ms-harness` differential runs against C++ `28dfd78` + `harness/golden` and

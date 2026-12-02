@@ -9,13 +9,19 @@ The architecture, milestones and conventions are in [PLAN.md](PLAN.md).
 
 ## Status
 
-**Pre-release, M9 (parity hardening).** All modules of the C++ reference are
-ported. The binary runs as a daily-driver tvheadend SAT>IP backend on real
-hardware and passed its 7-day standard-mix soak test (`main` `2c7ccbd`,
-2026-11-24 to 2026-12-01, both `x86_64` and `armv7` Enigma2 boxes); M9 exit
-remains gated on the C++ vs Rust decrypt-error/resource comparison.
+**Pre-release, M9 complete on user hardware / M10 improvements in progress.** All
+modules of the C++ reference are ported. The binary runs as a daily-driver
+tvheadend SAT>IP backend on real hardware (`x86_64` 8-tuner/DuoFlex CI main box
+and `armv7` Enigma2 box), passed its 7-day standard-mix soak test (`2c7ccbd`,
+2026-11-24 to 2026-12-01), and matched the C++ reference in steady-state
+decrypt-error and resource benchmarks ([docs/benchmarks-m9.md](docs/benchmarks-m9.md):
+`0.000` steady-state decrypt-error share, `0` scrambled packets after clear, `0`
+CC errors, and `4.23%` vs `2.23%` CPU on 2× HD DDCI after data-plane hot-path
+optimization).
 
-- Upstream baseline: `catalinii/minisatip` `28dfd78`.
+- Upstream baseline: `catalinii/minisatip` `28dfd78` (with selected upstream fixes
+  ported: `#1555` EMM ownership, `#1556` JSON/PIN/MMI safety, `#1558` late-CW
+  diagnostics, `#1565` DDCI PSI reservation, and opt-in `#1527` `--enigma-ddci`).
 - The C++ test suites are ported; `test_utils.cpp` 9 of its 12 tests (DEV-282).
 - The differential harness matches the C++ binary on 25 scenarios: RTSP/HTTP/RTP,
   DVBAPI against a fake OSCam, and direct + DDCI EN50221 CAPMTs through a fake CAM.
@@ -25,53 +31,63 @@ remains gated on the C++ vs Rust decrypt-error/resource comparison.
 
 | Feature | State |
 |---|---|
-| Linux DVB (8 DVB-S2 tuners) | verified: FTA through tvheadend |
-| DDCI (DuoFlex CI, a CI+ CAM in plain-CI mode, `-c 8:**2`) | verified: 3 channels descrambled without glitches, including rejoin |
+| Linux DVB (8 DVB-S2 tuners) | verified: 7-day soak + FTA/scrambled through tvheadend |
+| DDCI (DuoFlex CI, a CI+ CAM in plain-CI mode, `-c 8:**2`) | verified: 7-day soak, 3 channels without glitches/rejoin, `DEV-304` idle-edge CI writer, and C++ vs Rust `decerr.py` benchmark (0 steady-state decrypt errors, 0 CC errors) |
 | DVBAPI / oscam | fake oscam only |
 | Multi-CAM | fake CAM only |
 | SAT>IP client, netceiver, unicable/JESS, hardware descrambler | unit tests only |
-| Enigma2 (armv7, demux mode 3, `-k`) | verified: FTA and pids=all; CI routing untested (no CAM in that box) |
+| Enigma2 (armv7, demux mode 3, `-k`) | verified: 7-day soak (11.1 MiB flat RSS), FTA and `pids=all`; live CI routing and opt-in `--enigma-ddci` (`#1527`) untested (no CAM in that box) |
 
-Details are in [docs/hardware-matrix.md](docs/hardware-matrix.md).
+Details are in [docs/hardware-matrix.md](docs/hardware-matrix.md) and
+[docs/benchmarks-m9.md](docs/benchmarks-m9.md).
+
+### Opt-in extensions (off / C++-default by default)
+
+All M10 extensions below are disabled by default so the binary preserves C++
+`28dfd78` behaviour unless explicitly enabled (details in
+[docs/deviations.md](docs/deviations.md)):
+
+- **CAM recovery (`DEV-284`, `DEV-303`):**
+  - `--cam-recovery seconds` (every build) re-sends CAPMTs of a CI adapter whose
+    output stays mostly scrambled for that long after an MMI message (at most once
+    per 10 minutes; requires a post-zap clean window unless
+    `--cam-recovery-no-zap-guard` is set). On a DDCI CAM it also monitors each
+    service's ES pids and performs one silent leave-and-rejoin per join when a
+    service stays ≥90% scrambled for `max(seconds, 30 s)` (≥1000 scrambled ES
+    packets/window, excluding duplicate SIDs).
+  - `--cam-recovery-reset` (requires `--cam-recovery`) escalates confirmed
+    input-healthy `cam_stuck` / `cam_single_stuck` episodes to a single-slot
+    `CA_RESET` without disturbing FTA or other CI slots, with persistent per-slot
+    exponential backoff (`30m → 1h → 2h → 4h` cap) that decays after `2×cooldown`
+    sustained clean descrambling.
+  - `--ci-plus-recovery seconds` (`ci-plus` builds only, `DEV-281`) resets a CAM
+    that stops delivering CI+ keys after an MMI message.
+- **CA scheduling & multi-CAM policies (`DEV-305`):**
+  - `--ca-lazy-leave seconds` defers `del_pmt` on the `CaSink` hook with
+    same-generation in-place rescue and slot-pressure eviction.
+  - `--ca-rejoin-debounce ms` delays fresh rejoins after a real leave.
+  - `--ca-balance slots|bw|pack` switches multi-CAM DDCI allocation from fewest
+    channels (`slots`) to lowest smoothed CI input bitrate (`bw`) or same-adapter
+    CAT/EMM packing (`pack`).
+- **Enigma2 4K DVR loopback MTD (`DEV-306`, upstream `#1527`):**
+  - `--enigma-ddci` (active only with `-E` / Enigma2 detection) pairs frontend-less
+    `adapter0/demuxN` + `dvrN` devices with `/dev/ci{0,1}` over a ~2 MB 188-aligned
+    loopback push ring, `tsmux` PVR routing, `ciN_tsclk=high`, and `video0`
+    playpump unpause for multi-transponder CI on 4K Broadcom Enigma2 receivers.
 
 ### Known limitations
 
-- CI+ content control (DEV-151) is experimental and only built with the `ci-plus`
-  cargo feature; it was validated once on a real CI+ CAM (2026-10-24, see PLAN.md), but
-  needs more testers. A default build has no
-  CI+ support and forces plain CI on every slot, so CI+ CAMs work in CI-compatible
-  mode and CI+-protected channels will not descramble.
-- In `ci-plus` builds, `--ci-plus-recovery seconds` (off by default) resets a CAM
-  that stops delivering CI+ keys after an MMI message (DEV-281).
-- `--cam-recovery seconds` (off by default, every build; DEV-284) re-sends the CAPMTs
-  of a CI adapter whose output stays mostly scrambled for that long after an MMI
-  message, at most once per 10 minutes. A CAPMT change (a zap) needs a clean window
-  before the MMI message to arm it, unless `--cam-recovery-no-zap-guard` is given;
-  with the guard, a CAM error right after a zap, before the new service has
-  descrambled, gets no automatic recovery until a clean window that starts after the
-  zap is seen.
-- On a DDCI CAM, `--cam-recovery` also judges each service by its own ES pids: a
-  service that stays at least 90% scrambled for 30 s, or for the longer timeout, gets
-  one leave-and-rejoin of its own CAPMT per join, with no MMI message needed and
-  outside the 10-minute gap. The join lag (2 s) runs from the first service window
-  after the CAPMT join. A window counts as stuck only with at least 1000 scrambled ES
-  packets, so very low-rate services (for example a 64 kbit/s audio-only service) do
-  not trigger it, and a SID on more than one PMT of the CAM is excluded.
-- With `--cam-recovery`, `--cam-recovery-reset` (off by default, every build; DEV-303)
-  escalates confirmed input-healthy `cam_stuck` / `cam_single_stuck` episodes to a
-  single-slot `CA_RESET` (releasing and re-offering only that slot's PMTs without
-  disturbing FTA or other CI slots), rate-limited with persistent per-slot exponential
-  backoff (`30m → 1h → 2h → 4h` cap) that decays only after `2×cooldown` sustained
-  post-ready clean descrambling.
-- The runtime drives `ms_ca::CaDevice` directly, one PMT at a time as the scheduler offers
-  and removes it (the C++ event-driven path). Optional M10 CA policies (all off / C++-default
-  by default, every build; DEV-305) sit on that `CaSink` hook and DDCI allocator:
-  `--ca-lazy-leave seconds` defers `del_pmt` with in-place rescue and slot-pressure eviction,
-  `--ca-rejoin-debounce ms` delays fresh rejoins after a real leave, and
-  `--ca-balance slots|bw|pack` switches multi-CAM DDCI selection from fewest channels (`slots`)
-  to lowest live CI input bitrate (`bw`) or same-adapter CAT/EMM packing (`pack`).
-- Netceiver is parked (PLAN §3): the `ms-tuner` backend exists but the binary does
-  not use it, and `-n` is an unknown option, as in a C++ build without NETCVCLIENT.
+- CI+ content control (`DEV-151`) is experimental and only built with the `ci-plus`
+  cargo feature; it was validated once on a real CI+ CAM (2026-10-24, see `PLAN.md`),
+  but needs more testers. A default build has no CI+ support and forces plain CI on
+  every slot, so CI+ CAMs work in CI-compatible mode and CI+-protected channels
+  will not descramble.
+- Netceiver is parked (`PLAN.md` §3): the `ms-tuner` backend exists but the binary
+  does not use it, and `-n` is an unknown option, as in a C++ build without
+  `NETCVCLIENT`.
+- Multi-CAM, DVBAPI/OSCam, SAT>IP client, Unicable/JESS, hardware descrambler,
+  and Enigma2 CI / `--enigma-ddci` have not yet been validated on real hardware
+  (see [docs/hardware-matrix.md](docs/hardware-matrix.md)).
 
 ## Layout
 
@@ -127,7 +143,10 @@ Cargo features of the `minisatip` crate:
 cargo build --release -p minisatip --features dvbcsa,srt
 ```
 
-The release binary is about 1.5 MB stripped (x86_64).
+Stripped static `musl` release binaries are ~`2.1–2.3 MiB` on `x86_64` and
+~`1.9–2.0 MiB` on `armv7`/`aarch64` (under the 3 MiB embedded ceiling even with
+`diag-log` and hot-crate `opt-level = 2`; see
+[docs/benchmarks-m9.md](docs/benchmarks-m9.md)).
 
 Cross builds use [`cross`](https://github.com/cross-rs/cross); see
 `.github/workflows/ci.yml` for the musl target matrix (x86_64, armv7, aarch64 and
@@ -205,7 +224,8 @@ A foreground line looks like
 
 The bracketed fields are the local timestamp with milliseconds and the thread
 name. The main thread is `main`, each adapter data-plane thread is `AD<n>`, the
-CI poller is `CA_poll`, and the listener threads use their own names.
+CI poller is `CA_poll`, each DDCI writer thread is `CI_wr_<n>`, and the listener
+and `diag-log` (`logsink`, `heartbeat`) threads use their own names.
 
 ## License
 

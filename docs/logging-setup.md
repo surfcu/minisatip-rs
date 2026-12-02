@@ -110,7 +110,7 @@ one event per distinct key.
 | `session_open` | `session`, `proto`, `adapter`, `client` | Session id, `rtsp`/`http`, adapter, `host:port` | Playback starts for a session (once per session). |
 | `session_close` | `session`, `proto`, `adapter`, `client` | Same as `session_open` | A live session is closed or disabled. |
 | `capmt` | `ca`, `pmt_ids`, `hash`, `version`, `reason`, `skipped` | CA id, PMT ids (max 16), content hash, CAPMT version, reason, skipped flag | Every CAPMT send attempt, including one skipped because the content hash did not change. |
-| `cam_state` | `ca`, `state`, `mode`, `suppressed` | State `init`/`ready`/`reset`/`removed` (`mmi_recovery` with `--ci-plus-recovery`; `cam_recovery`, `cam_single_stuck` and `cam_stuck` with `--cam-recovery`, none of which resets the CAM); mode `ci`/`ci+`; `suppressed` only when > 0 | A CAM slot initialises, reports CA_INFO, is reset, had its module removed, re-sent CAPMTs, or alerted as stuck. Only changes are sent: a repeat is dropped (`cam_recovery` is always emitted, and `cam_single_stuck` and `cam_stuck` are always emitted without overwriting the slot's last state), and a slot reset straight after `init` (an empty or silent slot, reset by the 15 s command watchdog) is reported once, then its init/reset loop stays muted until another state or a mode change; that next event carries `suppressed`, the number of muted events. The text log still has every reset (`Requesting CA N close`). |
+| `cam_state` | `ca`, `state`, `mode`, `suppressed` | State `init`/`ready`/`reset`/`removed` (`mmi_recovery` with `--ci-plus-recovery`; `cam_recovery`, `cam_single_stuck`, and `cam_stuck` with `--cam-recovery` without resetting the CAM; `cam_recovery_reset` when opt-in `--cam-recovery-reset` escalates to a single-slot `CA_RESET`, DEV-303); mode `ci`/`ci+`; `suppressed` only when > 0 | A CAM slot initialises, reports CA_INFO, is reset, had its module removed, re-sent CAPMTs, alerted as stuck, or triggered an opt-in recovery reset. Only changes are sent: a repeat is dropped (`cam_recovery`, `cam_single_stuck`, `cam_stuck`, and `cam_recovery_reset` are always emitted without overwriting the slot's last state), and a slot reset straight after `init` (an empty or silent slot, reset by the 15 s command watchdog) is reported once, then its init/reset loop stays muted until another state or a mode change; that next event carries `suppressed`, the number of muted events. The text log still has every reset (`Requesting CA N close`). |
 | `cw` | `pmt`, `parity`, `ecm_ms`, `source` | PMT id, even/odd parity, milliseconds from ECM section to key (null when unknown), `dvbapi`/`ci+` | A control word is installed. |
 | `ddci_batch` | `adapter`, `grown_to` | Bytes | Flushed: CAM output grew the adapter batch; the largest value in the window is kept. |
 | `ddci_fifo_overflow` | `adapter`, `dropped` | DDCI device id (the device map key), bytes | Flushed: bytes lost when a DDCI FIFO overflowed. |
@@ -128,6 +128,11 @@ No event contains control words, key or IV bytes. `ciplus_uri` carries only the
 length because the EN 50221 layer (like the C++ implementation it ports) hashes
 the element 25 message without parsing its fields; there are no non-secret URI
 fields to report.
+
+In addition to the JSON events above, `diag-log` builds emit an `idle_pids` text
+line (`adapter N idle_pids (stream_stop|idle): outputs=0 active_pids=[...] open_demux_fds=[...]`)
+whenever an adapter's last stream stops and once per minute while idle, making
+leaked PID filters or demux FDs immediately visible in Loki (`DEV-280`).
 
 ### `capmt` reasons
 
@@ -179,7 +184,8 @@ output.
 
 The two runs are only comparable with the same channels, tuner count, CAM and
 load. A difference in any of those can change both the error level and the
-share of nonzero samples.
+share of nonzero samples. Recorded main-box results comparing C++
+`v2.0.168~28dfd78` and `minisatip-rs` are in [docs/benchmarks-m9.md](benchmarks-m9.md).
 
 ## Collecting with Grafana Alloy
 
