@@ -334,7 +334,7 @@ jobs:
           Each archive contains \`minisatip\`, \`html/\`, \`packaging/minisatip-rs.service\`, \`packaging/minisatip.conf.example\`, \`README.md\`, and \`LICENSE\`.
 
           ### Hardware Validation Status
-          - **Validated on real hardware:** Linux DVB-S2 (8-tuner 7-day soak + tvheadend), DuoFlex CI DDCI in plain-CI mode (\`-c 8:**2\`, 0 steady-state decrypt/CC errors), and Enigma2 \`armv7\` FTA / \`pids=all\`. CI+ (\`-ci-plus\` builds) has been validated on a single CI+ CAM and remains experimental pending broader CAM testing.
+          - **Validated on real hardware:** Linux DVB-S2 (8-tuner 7-day soak + tvheadend), DuoFlex CI DDCI in plain-CI mode (\`-c 8:**2\`, 0 steady-state decrypt/CC errors), and Enigma2 \`armv7\` FTA / \`pids=all\`. CI+ (\`-ci-plus\` builds) has passed a 24h CI+ soak and live fresh-pairing \`Signature_B\` verification on a single CI+ CAM and remains experimental pending broader CAM testing.
           - **Unit / fake-peer tested only (not yet validated on real hardware):** Multi-CAM (\`--ca-balance\`), DVBAPI/OSCam, SAT>IP client, Unicable/JESS, hardware descrambler, and Enigma2 CI / \`--enigma-ddci\`. Netceiver is parked and not compiled into release binaries.
 
           ### Verify downloads

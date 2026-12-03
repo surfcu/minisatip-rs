@@ -499,11 +499,16 @@ Unvalidated rows must be called out in release notes.
 
 ## Status
 
-- **Current milestone:** M9 complete (all exit criteria met: 16/16 C++ test suites ported, 25/25
-  differential harness parity, 7-day soak, C++ CPU/RSS/decerr benchmarks); M10 improvements done
-  (`DEV-303`–`DEV-311`, upstream `#1580`/`#1584`/`#1585`/`#1586` sync, data-plane CPU & lazy-memory
-  optimization, 7-target static `musl` release pipeline, cutting `v0.2.0-rc.1`) ahead of the
-  upstream-vs-separate decision.
+- **Current milestone:** **`v1.0.0` finalized** — M9 complete (16/16 C++ test suites ported,
+  25/25 differential harness parity, 7-day soak, C++ CPU/RSS/decerr benchmarks) and M10 complete
+  (`DEV-303`–`DEV-312`, upstream `#1580`/`#1584`/`#1585`/`#1586` sync, data-plane CPU &
+  lazy-memory optimization, 7-target static `musl` release pipeline, 24h CI+ soak, and live
+  hardware CI+ CAM fresh-pairing `Signature_B` validation).
+- **Release `v1.0.0` (2026-12-03):** Finalized `minisatip-rs` on `main` (`0c7b55a`, `119b6cf`,
+  `443e756`): fixed the normative `0x03` `DHPM` TLF tag in `message_B` (CI Plus v1.3.2 Table 6.3
+  & Annex J Table J.1) across host and `ms-fakecam`, added Annex J TLF + negative `0x05`/length
+  tests and an early 256-byte `Signature_B` length guard, validated fresh hardware CI+ pairing
+  and 24h CI+ soak, and bumped workspace version to `1.0.0`.
 - **Last session (2026-12-03, full audit hardening pass `DEV-312` on `rs/ergo-review-fixes`):**
   Applied all **4 HIGH** and **34 MEDIUM** findings from the workspace audit on top of `origin/main` (`d1e3fe4`):
   - **Config/PSI/TS (`S1-01`..`S1-08`):** config boolean last-value-wins + CLI `--ci-plus` replacement, `command_line` preservation, fail-closed `--ci-plus`, strict PAT multiple-of-4/length validation before PMT mutation, and TS section continuation/PUSI sync fixes (`ms-config`, `ms-psi`, `ms-sched`, `ms-ts`).

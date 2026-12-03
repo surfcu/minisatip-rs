@@ -11,7 +11,7 @@ intentional differences and opt-in extensions are tracked in
 
 ## Status
 
-**M9 parity & soak complete; M10 operational, CA, observability, and release improvements active on `main`.**
+**`v1.0.0` — Finalized drop-in Rust rewrite of `minisatip` (M9 parity & 7-day soak complete; M10 operational, CA, observability, security-hardening, and release milestones shipped).**
 
 - **Upstream parity:** Baseline `catalinii/minisatip` `28dfd78` with upstream bugfixes
   synced through `490b1c4` (`#1527` `--enigma-ddci`, `#1555` EMM ownership, `#1556`
@@ -43,7 +43,7 @@ intentional differences and opt-in extensions are tracked in
 |---|---|
 | Linux DVB (8 DVB-S2 tuners) | Verified: 7-day soak + FTA/scrambled through tvheadend |
 | DDCI (DuoFlex CI, plain-CI mode, `-c 8:**2`) | Verified: 7-day soak, 3 simultaneous channels without glitches/rejoin, `DEV-304` idle-edge CI writer, and C++ vs Rust `decerr.py` benchmark (0 steady-state decrypt errors, 0 CC errors) |
-| CI+ (`--features ci-plus` / `ci-plus-vendored`) | Experimental: validated on real CI+ hardware (full handshake, SAC keys, clear stream) and runtime `--ci-plus` / `--ci-plus-certs` controls; needs broader CAM testing |
+| CI+ (`--features ci-plus` / `ci-plus-vendored`) | Experimental: validated on a single real CI+ CAM (24h CI+ soak, fresh DH/RSA-PSS `Signature_B` pairing, SAC keys, clear stream, runtime `--ci-plus` / `--ci-plus-certs` controls); needs broader CAM testing |
 | Enigma2 (`armv7`, demux mode 3, `-k`) | Verified: 7-day soak (`2c7ccbd`) + `2.78 MiB` idle RSS (`c82b9e9`), FTA and `pids=all`; live CI routing and opt-in `--enigma-ddci` (`#1527`) untested on hardware |
 | DVBAPI / OSCam | Fake OSCam + differential harness only |
 | Multi-CAM (`--ca-balance`) | `ms-fakecam` + unit tests only |
@@ -444,7 +444,7 @@ cargo run -p ms-harness -- run --fast --runs 10  # 25-scenario differential suit
 ### Release packaging
 
 Pushing a version tag matching `[workspace.package].version` in `Cargo.toml`
-(e.g. `v0.1.1` or `v0.2.0-rc.1`) triggers
+(e.g. `v1.0.0`) triggers
 [`.github/workflows/release.yml`](.github/workflows/release.yml), which re-runs
 formatting, clippy, and tests, cross-compiles all 7 static `musl` artifacts via
 [`cross`](https://github.com/cross-rs/cross), enforces the `< 3 MiB` stripped binary
@@ -464,7 +464,7 @@ be triggered via `workflow_dispatch`, or packaged locally with
 
 ```sh
 scripts/package-release.sh bundle \
-  --version v0.2.0-rc.1 \
+  --version v1.0.0 \
   --target x86_64-unknown-linux-musl \
   --binary target/x86_64-unknown-linux-musl/release/minisatip \
   --out dist \
