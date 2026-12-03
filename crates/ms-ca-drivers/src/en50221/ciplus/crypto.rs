@@ -693,6 +693,37 @@ mod tests {
         let mut sig = signer.sign_to_vec().unwrap();
 
         assert!(verify_dhpm_signature(&cert, &nonce, &dhph, &dhpm, &sig));
+        assert!(!verify_dhpm_signature(
+            &cert,
+            &nonce,
+            &dhph,
+            &dhpm,
+            &sig[..255]
+        ));
+        let mut long_sig = sig.clone();
+        long_sig.push(0);
+        assert!(!verify_dhpm_signature(
+            &cert, &nonce, &dhph, &dhpm, &long_sig
+        ));
+
+        let mut bad_tag_msg = msg.clone();
+        bad_tag_msg[0x12e] = 0x05;
+        let mut bad_signer = Signer::new(MessageDigest::sha1(), &key).unwrap();
+        bad_signer.set_rsa_padding(Padding::PKCS1_PSS).unwrap();
+        bad_signer
+            .set_rsa_pss_saltlen(RsaPssSaltlen::custom(20))
+            .unwrap();
+        bad_signer.set_rsa_mgf1_md(MessageDigest::sha1()).unwrap();
+        bad_signer.update(&bad_tag_msg).unwrap();
+        let bad_tag_sig = bad_signer.sign_to_vec().unwrap();
+        assert!(!verify_dhpm_signature(
+            &cert,
+            &nonce,
+            &dhph,
+            &dhpm,
+            &bad_tag_sig
+        ));
+
         sig[0] ^= 0xff;
         assert!(!verify_dhpm_signature(&cert, &nonce, &dhph, &dhpm, &sig));
     }

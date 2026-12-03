@@ -330,7 +330,7 @@ impl CcState {
             ms_log::log!("dhpm out of range");
             return 0;
         }
-        let Some(sig_b) = self.elements.get(18) else {
+        let Some(sig_b) = self.elements.get(18).filter(|s| s.len() == 256) else {
             ms_log::log!("signature B invalid");
             return 0;
         };
