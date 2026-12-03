@@ -716,7 +716,7 @@ fn dh_signature_message(
     msg.extend_from_slice(&[0x04, 0x08, 0x00]);
     msg.extend_from_slice(dhph);
     if let Some(dhpm) = dhpm {
-        msg.extend_from_slice(&[0x05, 0x08, 0x00]);
+        msg.extend_from_slice(&[0x03, 0x08, 0x00]);
         msg.extend_from_slice(dhpm);
     }
     msg

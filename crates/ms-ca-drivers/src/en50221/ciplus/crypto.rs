@@ -277,7 +277,7 @@ fn dh_signature_message(
     msg.extend_from_slice(&[0x04, 0x08, 0x00]);
     msg.extend_from_slice(dhph);
     if let Some(dhpm) = dhpm {
-        msg.extend_from_slice(&[0x05, 0x08, 0x00]);
+        msg.extend_from_slice(&[0x03, 0x08, 0x00]);
         msg.extend_from_slice(dhpm);
     }
     msg
@@ -645,6 +645,29 @@ mod tests {
         let mut p_minus_2 = DH_P;
         p_minus_2[255] -= 2;
         assert!(dh_valid_public_key(&p_minus_2, &DH_P));
+    }
+
+    #[test]
+    fn dh_signature_message_matches_annex_j_tlf() {
+        let nonce = [0x11u8; 32];
+        let dhph = [0x22u8; 256];
+        let dhpm = [0x33u8; 256];
+
+        // CI Plus v1.3.2 Table 6.3 & Annex J Table J.1 TLF tags.
+        let msg_a = dh_signature_message(0x02, &nonce, &dhph, None);
+        assert_eq!(msg_a.len(), 0x12e);
+        assert_eq!(&msg_a[0..4], &[0x00, 0x00, 0x08, 0x01]);
+        assert_eq!(&msg_a[4..8], &[0x01, 0x00, 0x08, 0x02]);
+        assert_eq!(&msg_a[8..11], &[0x02, 0x01, 0x00]);
+        assert_eq!(&msg_a[11..43], &nonce);
+        assert_eq!(&msg_a[43..46], &[0x04, 0x08, 0x00]);
+        assert_eq!(&msg_a[46..0x12e], &dhph);
+
+        let msg_b = dh_signature_message(0x03, &nonce, &dhph, Some(&dhpm));
+        assert_eq!(msg_b.len(), 0x12e + 259);
+        assert_eq!(&msg_b[4..8], &[0x01, 0x00, 0x08, 0x03]);
+        assert_eq!(&msg_b[0x12e..0x131], &[0x03, 0x08, 0x00]);
+        assert_eq!(&msg_b[0x131..], &dhpm);
     }
 
     #[test]
