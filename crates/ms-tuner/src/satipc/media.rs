@@ -35,12 +35,12 @@ pub fn process_rtp_datagram(client: &mut Client, datagram: &[u8], out: &mut TsBu
         }
         client.rtp_seq = seq.wrapping_add(1);
     }
-    if datagram.len() <= RTP_HEADER {
+    if datagram.len() <= RTP_HEADER || datagram.len() > RTP_HEADER + MAX_UDP_PACKET_SIZE {
         return 0;
     }
-    let payload = &datagram[RTP_HEADER..datagram.len().min(RTP_HEADER + MAX_UDP_PACKET_SIZE)];
+    let payload = &datagram[RTP_HEADER..];
     // Some servers (e.g. XORO) send keep-alive RTP packets without TS payload.
-    if payload.len() < MAX_UDP_PACKET_SIZE && payload[0] != 0x47 {
+    if payload.len() < TS_PACKET_SIZE && payload[0] != 0x47 {
         // satipc.cpp:1103-1107; socket id/handle are not modelled here.
         ms_log::logm!(
             "discarding RTP packet without valid TS payload (sock {}, socket_id {}) [len={}]",
@@ -320,5 +320,52 @@ mod tests {
         demux.push(b"RTSP/1.0 200 OK\r\nContent-Length: -5\r\n\r\n");
         assert_eq!(demux.next_frame(), None);
         assert!(demux.take_oversized());
+    }
+
+    #[test]
+    fn rtp_keepalive_threshold_and_oversized_drop_match_cpp() {
+        let mut client = Client::new(0, "127.0.0.1", 554);
+        let mut out = TsBuf::new(8 * TS_PACKET_SIZE);
+
+        // Short (<188 B) non-0x47 keepalive is dropped.
+        let keepalive = rtp(1, &[0x00; 10]);
+        assert_eq!(process_rtp_datagram(&mut client, &keepalive, &mut out), 0);
+
+        // 188-byte payload with non-0x47 first byte is forwarded (C++ dlen < 188 only).
+        let mut one_pkt = vec![0x00u8; TS_PACKET_SIZE];
+        one_pkt[1] = 0xAA;
+        let msg = rtp(2, &one_pkt);
+        assert_eq!(
+            process_rtp_datagram(&mut client, &msg, &mut out),
+            TS_PACKET_SIZE
+        );
+
+        // Oversized (> 7 * 188 B) payload is dropped whole, not truncated.
+        let big = rtp(3, &vec![0x47u8; 8 * TS_PACKET_SIZE]);
+        assert_eq!(process_rtp_datagram(&mut client, &big, &mut out), 0);
+
+        // S3-04: exceeding MAX_PIDS sets force_pids instead of growing apid/dpid unboundedly.
+        client.enabled = true;
+        for pid in 0..200u16 {
+            client.set_pid(pid);
+        }
+        assert!(client.force_pids);
+        assert_eq!(client.apid.len(), 128);
+        client.force_pids = false;
+        client.apid.clear();
+        for pid in 0..200u16 {
+            client.del_filters(100, pid);
+        }
+        assert!(client.force_pids);
+        assert_eq!(client.dpid.len(), 128);
+
+        // S3-03: src=0 omitted and sr=0 emitted when sr_specified is set.
+        client.tp.src = 0;
+        client.tp.src_specified = true;
+        client.tp.sr = 0;
+        client.tp.sr_specified = true;
+        let s2 = client.s2_url();
+        assert!(!s2.contains("src=0"), "{s2}");
+        assert!(s2.contains("&sr=0"), "{s2}");
     }
 }

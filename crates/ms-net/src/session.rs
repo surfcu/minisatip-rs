@@ -637,7 +637,7 @@ impl SessionManager {
                 self.sock
             );
         };
-        let params = match existing {
+        let mut params = match existing {
             Some(_) => {
                 let mut params = self.streams[index].as_ref()?.params.clone();
                 merge_satip_url(url, &mut params);
@@ -645,6 +645,7 @@ impl SessionManager {
             }
             None => parse_satip_url_new(url).0,
         };
+        params.normalize_dvb_parameters();
         {
             let stream = self.streams[index].as_mut()?;
             stream.params = params;
@@ -1026,31 +1027,34 @@ impl SessionManager {
                 .as_ref()
                 .filter(|stream| stream.srt_sock != SRT_INVALID_SOCK)
                 .map(|stream| (stream.srt_sock, stream.srt_streamid.clone()));
-            let pending_sock = listener.take(streamid);
-            let (sock, source) = if pending_sock != SRT_INVALID_SOCK {
-                if let Some((old_sock, old_streamid)) = old_srt
-                    && old_sock != pending_sock
-                {
-                    if old_streamid == streamid {
-                        listener.ops().close(old_sock);
-                    } else {
-                        listener.return_socket(old_sock, &old_streamid);
-                    }
-                }
-                (pending_sock, "from pending")
-            } else if let Some((old_sock, old_streamid)) = old_srt
+            // stream.cpp:405-445: reuse connected same-streamid socket before taking pending.
+            let (sock, source) = if let Some((old_sock, old_streamid)) = &old_srt
                 && old_streamid == streamid
-                && listener.ops().is_connected(old_sock)
+                && listener.ops().is_connected(*old_sock)
             {
-                (old_sock, "reusing existing")
+                (*old_sock, "reusing existing")
             } else {
-                // stream.cpp:436.
-                ms_log::log_and_return!(
-                    Err(TransportError),
-                    "Failed finding pending SRT socket for sid {}, srt_streamid {}",
-                    id,
-                    streamid
-                );
+                let pending_sock = listener.take(streamid);
+                if pending_sock != SRT_INVALID_SOCK {
+                    if let Some((old_sock, old_streamid)) = old_srt
+                        && old_sock != pending_sock
+                    {
+                        if old_streamid == streamid {
+                            listener.ops().close(old_sock);
+                        } else {
+                            listener.return_socket(old_sock, &old_streamid);
+                        }
+                    }
+                    (pending_sock, "from pending")
+                } else {
+                    // stream.cpp:436.
+                    ms_log::log_and_return!(
+                        Err(TransportError),
+                        "Failed finding pending SRT socket for sid {}, srt_streamid {}",
+                        id,
+                        streamid
+                    );
+                }
             };
             let stream = self.streams[index].as_mut().expect("checked slot");
             stream.srt_sock = sock;
@@ -1242,12 +1246,18 @@ impl SessionManager {
     /// Mirrors `describe_streams` in `stream.cpp:82`: a query string selects the
     /// socket stream; `stream=` always selects and fails with `None` if unknown.
     pub fn describe_streams(&mut self, current: Option<StreamId>, url: &str) -> Option<String> {
+        const SDP_BUF_SIZE: usize = crate::describe::DESCRIBE_BUF_LEN;
+        const SDP_MAX_LEN: usize = SDP_BUF_SIZE - 1;
+
         let mut do_all = !url.contains('?');
         let mut selected = current.filter(|id| self.slot_index(*id).is_some());
         if let Some(position) = url.find("stream=") {
             do_all = false;
-            let number = parse_int_prefix(&url[position + "stream=".len()..], 0).saturating_sub(1);
-            selected = self.slot_index(number).map(|index| index as StreamId);
+            let raw = parse_int_prefix(&url[position + "stream=".len()..], 0);
+            if raw < 1 {
+                return None;
+            }
+            selected = self.slot_index(raw - 1).map(|index| index as StreamId);
             selected?;
         }
 
@@ -1259,20 +1269,25 @@ impl SessionManager {
         });
         let header_version = self.describe.session_version.unwrap_or(header_session);
         let (s2, t, c) = self.tuner_counts();
-        let mut sdp = format!(
-            "v=0\r\no=- {:010} {:010} IN {} {}\r\ns=SatIPServer:1 {},{},{}\r\nt={}\r\n",
-            header_session,
-            header_version,
-            if self.describe.local_host.contains(':') {
-                "IP6"
-            } else {
-                "IP4"
-            },
-            self.describe.local_host,
-            s2,
-            t,
-            c,
-            self.describe.time
+        let mut sdp = String::new();
+        push_bounded(
+            &mut sdp,
+            &format!(
+                "v=0\r\no=- {:010} {:010} IN {} {}\r\ns=SatIPServer:1 {},{},{}\r\nt={}\r\n",
+                header_session,
+                header_version,
+                if self.describe.local_host.contains(':') {
+                    "IP6"
+                } else {
+                    "IP4"
+                },
+                self.describe.local_host,
+                s2,
+                t,
+                c,
+                self.describe.time
+            ),
+            SDP_MAX_LEN,
         );
 
         let mut streams_enabled = 0;
@@ -1290,11 +1305,19 @@ impl SessionManager {
                 };
                 let port = stream.remote_port;
                 let fmtp = self.describe_adapter(id);
-                sdp.push_str(&format!(
-                    "m=video {port} RTP/AVP 33\r\nc=IN IP4 0.0.0.0\r\na=control:stream={}\r\na=fmtp:33 {fmtp}\r\na={state}\r\n",
-                    id + 1
-                ));
+                push_bounded(
+                    &mut sdp,
+                    &format!(
+                        "m=video {port} RTP/AVP 33\r\nc=IN IP4 0.0.0.0\r\na=control:stream={}\r\na=fmtp:33 {fmtp}\r\na={state}\r\n",
+                        id + 1
+                    ),
+                    SDP_MAX_LEN,
+                );
                 streams_enabled += 1;
+                if SDP_BUF_SIZE.saturating_sub(sdp.len()) < 10 {
+                    ms_log::log!("DESCRIBE BUFFER is full");
+                    return Some(sdp);
+                }
             }
         }
 
@@ -1308,16 +1331,21 @@ impl SessionManager {
                 "inactive"
             };
             let fmtp = self.describe_adapter(id);
-            sdp.push_str(&format!(
-                "m=video 0 RTP/AVP 33\r\nc=IN IP4 0.0.0.0\r\na=control:stream={}\r\na=fmtp:33 {fmtp}\r\nb=AS:5000\r\na={state}\r\n",
-                id + 1
-            ));
+            push_bounded(
+                &mut sdp,
+                &format!(
+                    "m=video 0 RTP/AVP 33\r\nc=IN IP4 0.0.0.0\r\na=control:stream={}\r\na=fmtp:33 {fmtp}\r\nb=AS:5000\r\na={state}\r\n",
+                    id + 1
+                ),
+                SDP_MAX_LEN,
+            );
         }
         Some(sdp)
     }
 
     /// One `a=fmtp:33` value, mirroring `describe_adapter` (`adapter.cpp:1448`).
     fn describe_adapter(&self, id: StreamId) -> String {
+        const DAD_MAX_LEN: usize = crate::describe::DESCRIBE_BUF_LEN - 1;
         let Some(stream) = self.stream(id) else {
             return String::new();
         };
@@ -1392,7 +1420,13 @@ impl SessionManager {
                 inversion_name(params.specinv),
             ),
         };
-        let description = format!("{body}{}", self.stream_pids_text(id, aid, params, use_ad));
+        let mut description = String::new();
+        push_bounded(&mut description, &body, DAD_MAX_LEN);
+        if description.len() < DAD_MAX_LEN {
+            let pids =
+                self.stream_pids_text(id, aid, params, use_ad, DAD_MAX_LEN - description.len());
+            push_bounded(&mut description, &pids, DAD_MAX_LEN);
+        }
         ms_log::logl!(
             ms_log::LOG_ADAPTER,
             "describe_adapter: sid {} aid {} => {}",
@@ -1409,23 +1443,29 @@ impl SessionManager {
         aid: i32,
         params: &TuneParams,
         use_ad: bool,
+        max_len: usize,
     ) -> String {
         if use_ad {
             let pids = self.sched.stream_pids(aid, id);
             if pids.is_empty() {
                 return "none".to_owned();
             }
-            return pids
-                .iter()
-                .map(|pid| {
-                    if *pid == i32::from(PID_ALL) {
-                        "all".to_owned()
-                    } else {
-                        pid.to_string()
-                    }
-                })
-                .collect::<Vec<_>>()
-                .join(",");
+            let mut out = String::new();
+            for pid in pids {
+                let piece = if pid == i32::from(PID_ALL) {
+                    "all".to_owned()
+                } else {
+                    pid.to_string()
+                };
+                if !out.is_empty() {
+                    push_bounded(&mut out, ",", max_len);
+                }
+                push_bounded(&mut out, &piece, max_len);
+                if out.len() >= max_len {
+                    break;
+                }
+            }
+            return out;
         }
         if params.pids.is_all() {
             return "all".to_owned();
@@ -1433,18 +1473,22 @@ impl SessionManager {
         if params.pids.is_empty() {
             return "none".to_owned();
         }
-        params
-            .pids
-            .iter()
-            .map(|pid| {
-                if pid == PID_ALL {
-                    "all".to_owned()
-                } else {
-                    pid.to_string()
-                }
-            })
-            .collect::<Vec<_>>()
-            .join(", ")
+        let mut out = String::new();
+        for pid in params.pids.iter() {
+            let piece = if pid == PID_ALL {
+                "all".to_owned()
+            } else {
+                pid.to_string()
+            };
+            if !out.is_empty() {
+                push_bounded(&mut out, ", ", max_len);
+            }
+            push_bounded(&mut out, &piece, max_len);
+            if out.len() >= max_len {
+                break;
+            }
+        }
+        out
     }
 
     fn tuner_counts(&self) -> (usize, usize, usize) {
@@ -1842,9 +1886,21 @@ fn delivery_system_name(sys: DeliverySystem) -> &'static str {
     }
 }
 
+fn push_bounded(out: &mut String, text: &str, max_len: usize) {
+    let rem = max_len.saturating_sub(out.len());
+    if rem == 0 {
+        return;
+    }
+    let mut end = text.len().min(rem);
+    while !text.is_char_boundary(end) {
+        end -= 1;
+    }
+    out.push_str(&text[..end]);
+}
+
 fn modulation_name(params: &TuneParams) -> &'static str {
     if !params.mtype_specified {
-        return "auto";
+        return "";
     }
     match params.mtype {
         0 => "qpsk",
@@ -1853,7 +1909,7 @@ fn modulation_name(params: &TuneParams) -> &'static str {
         3 => "64qam",
         4 => "128qam",
         5 => "256qam",
-        6 => "auto",
+        6 => "",
         7 => "8vsb",
         8 => "16vsb",
         9 => "8psk",
@@ -1872,7 +1928,7 @@ fn pilot_name(pilot: Option<bool>) -> &'static str {
     match pilot {
         Some(true) => "on",
         Some(false) => "off",
-        None => "auto",
+        None => "",
     }
 }
 
@@ -1884,15 +1940,14 @@ fn rolloff_name(rolloff: Option<u8>) -> &'static str {
         Some(4) => "0.15",
         Some(5) => "0.10",
         Some(6) => "0.05",
-        // ROLLOFF_AUTO, and the value_or default when unset.
-        Some(3) | None => "auto",
+        Some(3) | None => "",
         Some(_) => "",
     }
 }
 
 fn fec_name(params: &TuneParams) -> &'static str {
     if !params.fec_specified {
-        return "auto";
+        return "";
     }
     match params.fec {
         0 => "none",
@@ -1904,7 +1959,7 @@ fn fec_name(params: &TuneParams) -> &'static str {
         6 => "67",
         7 => "78",
         8 => "89",
-        9 => "auto",
+        9 => "",
         10 => "35",
         11 => "910",
         12 => "25",
@@ -1924,8 +1979,7 @@ fn transmission_mode_name(mode: Option<i32>) -> &'static str {
         Some(6) => "32k",
         Some(7) => "c1",
         Some(8) => "c3780",
-        // TRANSMISSION_MODE_AUTO, and the value_or default when unset.
-        Some(2) | None => "auto",
+        Some(2) | None => "",
         Some(_) => "",
     }
 }
@@ -1942,18 +1996,16 @@ fn guard_interval_name(guard: Option<i32>) -> &'static str {
         Some(8) => "pn420",
         Some(9) => "pn595",
         Some(10) => "pn945",
-        // GUARD_INTERVAL_AUTO, and the value_or default when unset.
-        Some(4) | None => "auto",
+        Some(4) | None => "",
         Some(_) => "",
     }
 }
 
 fn inversion_name(inversion: Option<i32>) -> &'static str {
     match inversion {
-        Some(0) => "off",
-        Some(1) => "on",
-        // INVERSION_AUTO, and the value_or default when unset.
-        Some(2) | None => "auto",
+        Some(0) => "0",
+        Some(1) => "1",
+        Some(2) | None => "",
         Some(_) => "",
     }
 }

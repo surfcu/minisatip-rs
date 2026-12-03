@@ -667,6 +667,14 @@ impl CaRuntime {
                 sched.init_ca_for_adapter(aid, ca_id);
                 self.ddci_cam(aid, |cam, _| cam.enabled = true);
             }
+            Notice::InitFailed(aid, seq) => {
+                if state.dvbca.is_current_init(aid, seq) {
+                    self.ddci_cam(aid, |cam, _| {
+                        cam.enabled = false;
+                        cam.initialized = false;
+                    });
+                }
+            }
             Notice::Caids(aid, new_caids) => {
                 // `tables.cpp add_caid_mask` for every supported CAID.
                 let adapter_known = sched.adapter(aid).is_some();
@@ -850,6 +858,7 @@ impl CaRuntime {
 
     /// An adapter left the scheduler; its data plane is gone.
     pub fn adapter_removed(&mut self, aid: usize) {
+        let aid_i32 = aid as i32;
         self.adapters.remove(&aid);
         self.section_pids.remove(&aid);
         self.hw_nodes.remove(&aid);
@@ -860,7 +869,24 @@ impl CaRuntime {
             .retain(|&(ci, h), _| ci != aid && h != aid);
         self.ecm_window_base
             .retain(|&(ci, h), _| ci != aid && usize::from(h) != aid);
-        self.router.forget_adapter(aid as i32);
+        if let Some(dvbapi) = self.dvbapi.as_mut() {
+            let gone: Vec<i32> = dvbapi
+                .filter_owner
+                .iter()
+                .filter(|(_, (ad, _))| *ad == aid_i32)
+                .map(|(fid, _)| *fid)
+                .collect();
+            for fid in gone {
+                dvbapi.filter_owner.remove(&fid);
+                if let Some(id) = dvbapi.filters.remove(&fid) {
+                    dvbapi.by_id.remove(&id);
+                }
+            }
+        }
+        if let Some(link) = self.ddci.as_mut() {
+            link.cat_filters.retain(|_, (_, ad)| *ad != aid_i32);
+        }
+        self.router.forget_adapter(aid_i32);
         self.sync_dirty = true;
     }
 
@@ -3316,6 +3342,15 @@ mod ci_stage_tests {
             ca.dvbca_notices(&mut sched);
             assert!(!hub.lock().ddci.is_ca_initializing(8), "ready again");
         }
+
+        // Stale InitFailed from an earlier init attempt is ignored; current init clears enabled.
+        notices.send(Notice::InitFailed(8, 0)).unwrap();
+        ca.dvbca_notices(&mut sched);
+        assert!(hub.lock().ddci.cams[&8].enabled);
+        notices.send(Notice::InitFailed(8, 1)).unwrap();
+        ca.dvbca_notices(&mut sched);
+        assert!(!hub.lock().ddci.cams[&8].enabled);
+        assert!(!hub.lock().ddci.is_ca_initializing(8));
     }
 
     // ddci_read_sec_data: read_dmx decrypts the CAM output on the CI adapter

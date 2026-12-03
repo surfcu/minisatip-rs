@@ -93,6 +93,8 @@ pub struct TuneParams {
     pub msys: DeliverySystem,
     /// Symbol rate in sym/s, like the C++ `transponder::sr` (`sr * 1000`).
     pub sr: u32,
+    /// Whether `sr` was explicitly present (e.g. `sr=0` vs omitted).
+    pub sr_specified: bool,
     /// Source or diSEqC input (`std::optional<int>` in C++).
     pub src: i32,
     /// Whether `src` was present, like the C++ optional `diseqc`.
@@ -206,6 +208,22 @@ impl TuneParams {
     /// `tp->sr.value_or(0)`.
     pub fn sr_value(&self) -> i32 {
         self.sr as i32
+    }
+
+    /// Forces switch position 1 and DVB-S/S2 default modulation (`copy_dvb_parameters`).
+    pub fn normalize_dvb_parameters(&mut self) {
+        if self.src_value() < 1 {
+            self.src = 1;
+            self.src_specified = true;
+        }
+        if self.msys == DeliverySystem::DvbS2 && !self.mtype_specified {
+            self.mtype = 9;
+            self.mtype_specified = true;
+        }
+        if self.msys == DeliverySystem::DvbS && !self.mtype_specified {
+            self.mtype = 0;
+            self.mtype_specified = true;
+        }
     }
 }
 

@@ -1486,6 +1486,7 @@ impl Ddci {
         };
         let slot_changed = d.pmt[pos].id != pmt.id;
         d.pmt[pos].id = pmt.id;
+        d.pmt[pos].pcr_pid = 0x1FFF;
         d.pmt[pos].last_pmt = 0;
         self.pmt_sids.insert(pmt.id, pmt.sid);
         if slot_changed {
@@ -1869,6 +1870,14 @@ impl Ddci {
         p
     }
 
+    fn is_dropped_ecm(d: &DdciDevice, ad: u16, desc: &ms_ca::program::RawDescriptor) -> bool {
+        if !desc.is_ca() || desc.data.len() < 4 {
+            return false;
+        }
+        let raw = (u16::from(desc.data[2] & 0x1F) << 8) | u16::from(desc.data[3]);
+        Self::safe_get_pid_mapping(d, ad, raw) == 0
+    }
+
     fn safe_get_pid_mapping(d: &DdciDevice, ad: u16, pid: u16) -> u16 {
         d.mapping
             .get(&(ad, pid))
@@ -1915,6 +1924,11 @@ impl Ddci {
         );
         let mut pi_len = 0usize;
         for ca in &pmt.caids {
+            let ecm_pid = Self::safe_get_pid_mapping(d, pmt.adapter, ca.pid);
+            // Dropped ECM (generated-PSI pid): the CAM receives no stream for pid 0.
+            if ecm_pid == 0 {
+                continue;
+            }
             let private = ca.private_data.len();
             if b.len() + 10 + private > pmt_size {
                 ms_log::log!(
@@ -1926,7 +1940,7 @@ impl Ddci {
             b.push(0x09);
             b.push((4 + private) as u8);
             b.extend_from_slice(&ca.caid.to_be_bytes());
-            b.extend_from_slice(&Self::safe_get_pid_mapping(d, pmt.adapter, ca.pid).to_be_bytes());
+            b.extend_from_slice(&ecm_pid.to_be_bytes());
             b.extend_from_slice(&ca.private_data);
             pi_len += 6 + private;
             ms_log::logm!(
@@ -1952,7 +1966,17 @@ impl Ddci {
                     continue;
                 }
             }
-            let es_info_len: usize = s.descriptors.iter().map(|d| d.data.len() + 2).sum();
+            let ddci_stream = Self::safe_get_pid_mapping(d, pmt.adapter, s.pid);
+            // Dropped at push (generated-PSI pid): never advertise pid 0 as a stream.
+            if ddci_stream == 0 {
+                continue;
+            }
+            let es_info_len: usize = s
+                .descriptors
+                .iter()
+                .filter(|desc| !Self::is_dropped_ecm(d, pmt.adapter, desc))
+                .map(|desc| desc.data.len() + 2)
+                .sum();
             if b.len() + 9 + es_info_len > pmt_size {
                 ms_log::log!(
                     "ddci_create_pmt: truncating PMT {} stream list, buffer full",
@@ -1961,9 +1985,12 @@ impl Ddci {
                 break;
             }
             b.push(s.stream_type);
-            b.extend_from_slice(&Self::safe_get_pid_mapping(d, pmt.adapter, s.pid).to_be_bytes());
+            b.extend_from_slice(&ddci_stream.to_be_bytes());
             b.extend_from_slice(&(es_info_len as u16).to_be_bytes());
             for desc in &s.descriptors {
+                if Self::is_dropped_ecm(d, pmt.adapter, desc) {
+                    continue;
+                }
                 b.push(desc.tag);
                 b.push(desc.data.len() as u8);
                 if desc.is_ca() && desc.data.len() >= 4 {

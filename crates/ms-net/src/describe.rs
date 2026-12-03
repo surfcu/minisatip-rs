@@ -76,11 +76,11 @@ pub fn describe_adapter(input: &DescribeInput<'_>) -> String {
                 t.freq / 1_000,
                 pol_name(t.pol),
                 delsys_name(t.msys),
-                modulation_name(t.mtype),
+                modulation_name(t),
                 pilot_name(t.plts),
                 rolloff_name(t.ro),
                 t.sr / 1_000,
-                fec_name(t.fec),
+                fec_name(t),
             );
         }
         DeliverySystem::DvbT | DeliverySystem::DvbT2 => {
@@ -95,9 +95,9 @@ pub fn describe_adapter(input: &DescribeInput<'_>) -> String {
                 t.bw.unwrap_or(8_000_000) / 1_000_000,
                 delsys_name(t.msys),
                 tmode_name(t.tmode),
-                modulation_name(t.mtype),
+                modulation_name(t),
                 gi_name(t.gi),
-                fec_name(t.fec),
+                fec_name(t),
                 positive(t.plp),
                 t.t2id.unwrap_or(0),
                 t.sm.unwrap_or(0),
@@ -114,7 +114,7 @@ pub fn describe_adapter(input: &DescribeInput<'_>) -> String {
                 f64::from(t.freq) / 1_000.0,
                 t.bw.unwrap_or(8_000_000) / 1_000_000,
                 delsys_name(t.msys),
-                modulation_name(t.mtype),
+                modulation_name(t),
                 t.sr / 1_000,
                 t.c2tft.unwrap_or(0),
                 positive(t.ds),
@@ -217,8 +217,11 @@ pub fn delsys_name(msys: DeliverySystem) -> &'static str {
     }
 }
 
-fn modulation_name(mtype: u32) -> &'static str {
-    match mtype {
+fn modulation_name(t: &TuneParams) -> &'static str {
+    if !t.mtype_specified {
+        return "";
+    }
+    match t.mtype {
         0 => "qpsk",
         1 => "16qam",
         2 => "32qam",
@@ -239,8 +242,11 @@ fn modulation_name(mtype: u32) -> &'static str {
     }
 }
 
-fn fec_name(fec: u8) -> &'static str {
-    match fec {
+fn fec_name(t: &TuneParams) -> &'static str {
+    if !t.fec_specified {
+        return "";
+    }
+    match t.fec {
         0 => "none",
         1 => "12",
         2 => "23",

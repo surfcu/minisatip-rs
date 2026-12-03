@@ -1898,3 +1898,77 @@ fn multi_cam_balance_pack_prefers_same_adapter_and_consolidates_before_spilling(
         "same-adapter affinity routes adapter 3 service onto CAM 9"
     );
 }
+
+#[test]
+fn process_pmt_resets_stale_pcr_pid_when_slot_reused() {
+    let mut x = Ddci::new();
+    x.create_adapter(1);
+    x.devices.insert(0, device(0, 1));
+    x.cams.insert(0, cam(true));
+    x.add_caid_mask(0, 0x0100, 0xFFFF);
+
+    let mut t = ProgramTable::new();
+    let p1 = create_pmt(&mut t, 1, 100, 601, 602, 0x0100, 0x0500);
+    t.get_mut(p1).unwrap().pcr_pid = 601;
+    assert_eq!(x.process_pmt(1, &prog(&t, p1), false), TablesResult::Ok);
+    assert_eq!(x.devices[&0].pmt[0].pcr_pid, 601);
+
+    x.del_pmt(1, &prog(&t, p1));
+    let p2 = create_pmt(&mut t, 1, 200, 701, 702, 0x0100, 0x0501);
+    t.get_mut(p2).unwrap().pcr_pid = 0;
+    assert_eq!(x.process_pmt(1, &prog(&t, p2), false), TablesResult::Ok);
+    assert_eq!(x.devices[&0].pmt[0].pcr_pid, 0x1FFF);
+}
+
+#[test]
+fn create_pmt_skips_dropped_zero_mapped_pids_and_descriptors() {
+    use std::collections::BTreeSet;
+
+    let mut x = Ddci::new();
+    let mut d = device(0, 4);
+    let zero_map = |pid: u16| Mapping {
+        ad: 1,
+        pid,
+        ddci_pid: 0,
+        ddci: 0,
+        rewrite: false,
+        pmt: BTreeSet::new(),
+        filter_id: None,
+        pid_added: false,
+    };
+    // Dropped ECMs (pid 0x0300, 0x0573) and dropped ES stream (pid 601).
+    d.mapping.insert((1, 0x0300), zero_map(0x0300));
+    d.mapping.insert((1, 0x0573), zero_map(0x0573));
+    d.mapping.insert((1, 601), zero_map(601));
+    x.devices.insert(0, d);
+
+    let mut t = ProgramTable::new();
+    let id = t.add(1, 500, 1000);
+    {
+        let p = t.get_mut(id).unwrap();
+        p.pid = 1000;
+        p.add_caid(0x0100, 0x0300, &[]);
+        p.add_caid(0x0500, 0x0301, &[]);
+        p.add_stream(601, 2, false, false);
+        p.add_stream(602, 4, true, false);
+        p.streams[1].descriptors.push(ca_descriptor(0x0B00, 0x0573));
+        p.streams[1].descriptors.push(ca_descriptor(0x0B01, 0x0574));
+    }
+
+    let mut dp = DdciPmt {
+        ver: 0,
+        pcr_pid: 0x1FFF,
+        ..DdciPmt::default()
+    };
+    let psi = x.create_pmt(0, &prog(&t, id), 512, &mut dp);
+    let parsed = Pmt::parse(&psi[1..], CrcCheck::Verify).expect("valid PMT CRC");
+    assert_eq!(parsed.program_info.len(), 1);
+    assert_eq!(parsed.program_info[0].ca_system_id(), Some(0x0500));
+    assert_eq!(parsed.streams.len(), 1);
+    assert_eq!(parsed.streams[0].elementary_pid, 602);
+    assert_eq!(parsed.streams[0].descriptors.len(), 1);
+    assert_eq!(
+        parsed.streams[0].descriptors[0].ca_system_id(),
+        Some(0x0B01)
+    );
+}

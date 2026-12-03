@@ -3,8 +3,10 @@
 use openssl::bn::{BigNum, BigNumContext};
 use openssl::hash::{Hasher, MessageDigest};
 use openssl::pkey::{PKey, Private};
-use openssl::sign::{RsaPssSaltlen, Signer};
+use openssl::rsa::Padding;
+use openssl::sign::{RsaPssSaltlen, Signer, Verifier};
 use openssl::symm::{Cipher, Crypter, Mode};
+use openssl::x509::X509;
 
 use super::ffi::wipe;
 
@@ -223,6 +225,24 @@ pub fn dh_gen_exp(rng: &mut dyn Rng) -> [u8; 256] {
     try_dh_gen_exp(rng).unwrap_or([0u8; 256])
 }
 
+/// Validates `2 <= key <= modulus - 2` before modular exponentiation.
+pub fn dh_valid_public_key(key: &[u8], modulus: &[u8]) -> bool {
+    let (Ok(key), Ok(modulus), Ok(two)) = (
+        BigNum::from_slice(key),
+        BigNum::from_slice(modulus),
+        BigNum::from_u32(2),
+    ) else {
+        return false;
+    };
+    let Ok(mut max) = BigNum::new() else {
+        return false;
+    };
+    if max.checked_sub(&modulus, &two).is_err() {
+        return false;
+    }
+    key >= two && key <= max
+}
+
 /// `dh_mod_exp`: `base ^ exp mod modulus`, left-padded to `out_len`.
 pub fn dh_mod_exp(base: &[u8], exp: &[u8], modulus: &[u8], out_len: usize) -> Option<Vec<u8>> {
     let base = BigNum::from_slice(base).ok()?;
@@ -242,39 +262,64 @@ pub fn dh_mod_exp(base: &[u8], exp: &[u8], modulus: &[u8], out_len: usize) -> Op
     Some(out)
 }
 
-/// `dh_dhph_signature`: RSA-PSS/SHA-1 (MGF1-SHA1, salt 20) over the
-/// 0x12e-byte authentication message built here.
+fn dh_signature_message(
+    msg_label: u8,
+    nonce: &[u8; 32],
+    dhph: &[u8; 256],
+    dhpm: Option<&[u8; 256]>,
+) -> Vec<u8> {
+    let extra = if dhpm.is_some() { 259 } else { 0 };
+    let mut msg = Vec::with_capacity(0x12e + extra);
+    msg.extend_from_slice(&[0x00, 0x00, 0x08, 0x01]);
+    msg.extend_from_slice(&[0x01, 0x00, 0x08, msg_label]);
+    msg.extend_from_slice(&[0x02, 0x01, 0x00]);
+    msg.extend_from_slice(nonce);
+    msg.extend_from_slice(&[0x04, 0x08, 0x00]);
+    msg.extend_from_slice(dhph);
+    if let Some(dhpm) = dhpm {
+        msg.extend_from_slice(&[0x05, 0x08, 0x00]);
+        msg.extend_from_slice(dhpm);
+    }
+    msg
+}
+
+/// `dh_dhph_signature`: RSA-PSS/SHA-1 (MGF1-SHA1, salt 20) over `message_A`.
 pub fn dhph_signature(
     nonce: &[u8; 32],
     dhph: &[u8; 256],
     key: &PKey<Private>,
 ) -> Option<[u8; 256]> {
-    let mut msg = [0u8; 0x12e];
-    msg[0x00] = 0x00; // version
-    msg[0x01] = 0x00;
-    msg[0x02] = 0x08; // len (bits)
-    msg[0x03] = 0x01; // version data
-    msg[0x04] = 0x01; // msg_label
-    msg[0x05] = 0x00;
-    msg[0x06] = 0x08; // len (bits)
-    msg[0x07] = 0x02; // message data
-    msg[0x08] = 0x02; // auth_nonce
-    msg[0x09] = 0x01;
-    msg[0x0a] = 0x00; // len (bits)
-    msg[0x0b..0x2b].copy_from_slice(nonce);
-    msg[0x2b] = 0x04; // DHPH - DH public key host
-    msg[0x2c] = 0x08;
-    msg[0x2d] = 0x00; // len (bits)
-    msg[0x2e..].copy_from_slice(dhph);
-
+    let msg = dh_signature_message(0x02, nonce, dhph, None);
     let mut signer = Signer::new(MessageDigest::sha1(), key).ok()?;
-    signer
-        .set_rsa_padding(openssl::rsa::Padding::PKCS1_PSS)
-        .ok()?;
+    signer.set_rsa_padding(Padding::PKCS1_PSS).ok()?;
     signer.set_rsa_pss_saltlen(RsaPssSaltlen::custom(20)).ok()?;
     signer.set_rsa_mgf1_md(MessageDigest::sha1()).ok()?;
     signer.update(&msg).ok()?;
     signer.sign_to_vec().ok()?.try_into().ok()
+}
+
+/// Verifies `Signature_B` (RSA-PSS/SHA-1, MGF1-SHA1, salt 20) over `message_B`.
+pub fn verify_dhpm_signature(
+    cert: &X509,
+    nonce: &[u8; 32],
+    dhph: &[u8; 256],
+    dhpm: &[u8; 256],
+    signature: &[u8],
+) -> bool {
+    let Ok(key) = cert.public_key() else {
+        return false;
+    };
+    let Ok(mut verifier) = Verifier::new(MessageDigest::sha1(), &key) else {
+        return false;
+    };
+    let msg = dh_signature_message(0x03, nonce, dhph, Some(dhpm));
+    verifier.set_rsa_padding(Padding::PKCS1_PSS).is_ok()
+        && verifier
+            .set_rsa_pss_saltlen(RsaPssSaltlen::custom(20))
+            .is_ok()
+        && verifier.set_rsa_mgf1_md(MessageDigest::sha1()).is_ok()
+        && verifier.update(&msg).is_ok()
+        && verifier.verify(signature).unwrap_or(false)
 }
 
 /// `add_padding`: 0x80 then zeros until the length counted from `len_from`
@@ -581,5 +626,51 @@ mod tests {
             }
         }
         assert_eq!(dh_gen_exp(&mut Fixed), [0x5a; 256]);
+    }
+
+    #[test]
+    fn dh_valid_public_key_enforces_two_to_p_minus_two() {
+        assert!(!dh_valid_public_key(&[0u8; 256], &DH_P));
+        let mut one = [0u8; 256];
+        one[255] = 1;
+        assert!(!dh_valid_public_key(&one, &DH_P));
+        let mut two = [0u8; 256];
+        two[255] = 2;
+        assert!(dh_valid_public_key(&two, &DH_P));
+        assert!(dh_valid_public_key(&DH_G, &DH_P));
+        let mut p_minus_1 = DH_P;
+        p_minus_1[255] -= 1;
+        assert!(!dh_valid_public_key(&p_minus_1, &DH_P));
+        assert!(!dh_valid_public_key(&DH_P, &DH_P));
+        let mut p_minus_2 = DH_P;
+        p_minus_2[255] -= 2;
+        assert!(dh_valid_public_key(&p_minus_2, &DH_P));
+    }
+
+    #[test]
+    fn dhpm_signature_roundtrip_and_tamper_rejection() {
+        let rsa = openssl::rsa::Rsa::generate(2048).unwrap();
+        let key = PKey::from_rsa(rsa).unwrap();
+        let mut builder = X509::builder().unwrap();
+        builder.set_pubkey(&key).unwrap();
+        builder.sign(&key, MessageDigest::sha1()).unwrap();
+        let cert = builder.build();
+
+        let nonce = [0x11u8; 32];
+        let dhph = [0x22u8; 256];
+        let dhpm = [0x33u8; 256];
+        let msg = dh_signature_message(0x03, &nonce, &dhph, Some(&dhpm));
+        let mut signer = Signer::new(MessageDigest::sha1(), &key).unwrap();
+        signer.set_rsa_padding(Padding::PKCS1_PSS).unwrap();
+        signer
+            .set_rsa_pss_saltlen(RsaPssSaltlen::custom(20))
+            .unwrap();
+        signer.set_rsa_mgf1_md(MessageDigest::sha1()).unwrap();
+        signer.update(&msg).unwrap();
+        let mut sig = signer.sign_to_vec().unwrap();
+
+        assert!(verify_dhpm_signature(&cert, &nonce, &dhph, &dhpm, &sig));
+        sig[0] ^= 0xff;
+        assert!(!verify_dhpm_signature(&cert, &nonce, &dhph, &dhpm, &sig));
     }
 }

@@ -591,12 +591,23 @@ const PLAYLIST_SUFFIX: &str = "</satip:X_SATIPM3U>\r\n";
 
 struct Parser<'a> {
     args: &'a [String],
+    raw_args: &'a [String],
     opts: Options,
     warnings: Vec<String>,
     is_log: bool,
     disabled: [bool; MAX_ADAPTERS],
     allocated: [bool; MAX_ADAPTERS],
     slave_master: [i32; MAX_ADAPTERS],
+    config_toggles: ConfigOverrides,
+}
+
+#[derive(Default)]
+struct ConfigOverrides {
+    ipv6: bool,
+    disable_pmt_scan: bool,
+    drop_encrypted: bool,
+    syslog: bool,
+    ci_plus: bool,
 }
 
 /// The options of this build: without NETCVCLIENT the C++ `long_options` table,
@@ -656,9 +667,15 @@ fn lookup_short_spec(c: char) -> Option<&'static OptSpec> {
     compiled_options().find(|spec| spec.short == Some(c))
 }
 
-/// Expands `--config <file>` arguments before remaining CLI flags so CLI wins.
-fn expand_config_args(args: &[String]) -> Result<(Vec<String>, Vec<String>), OptError> {
-    let mut config_tokens = Vec::new();
+type ExtractedConfig = (
+    Vec<crate::config_file::ConfigEntry>,
+    Vec<String>,
+    Vec<String>,
+);
+
+/// Extracts `--config <file>` entries while keeping remaining CLI tokens separate.
+fn extract_config_args(args: &[String]) -> Result<ExtractedConfig, OptError> {
+    let mut config_entries = Vec::new();
     let mut cli_tokens = Vec::new();
     let mut config_files = Vec::new();
     let mut i = 0;
@@ -677,7 +694,7 @@ fn expand_config_args(args: &[String]) -> Result<(Vec<String>, Vec<String>), Opt
             match lookup_long_spec(body, "--") {
                 LongMatch::Found(spec, inline) if spec.id == OptId::Config => {
                     let (path, step) = config_arg_path(args, i, inline)?;
-                    config_tokens.extend(crate::config_file::load_file(path)?);
+                    config_entries.extend(crate::config_file::load_entries(path)?);
                     config_files.push(path.to_owned());
                     i += step;
                 }
@@ -708,7 +725,7 @@ fn expand_config_args(args: &[String]) -> Result<(Vec<String>, Vec<String>), Opt
             match lookup_long_spec(rest, "-") {
                 LongMatch::Found(spec, inline) if spec.id == OptId::Config => {
                     let (path, step) = config_arg_path(args, i, inline)?;
-                    config_tokens.extend(crate::config_file::load_file(path)?);
+                    config_entries.extend(crate::config_file::load_entries(path)?);
                     config_files.push(path.to_owned());
                     i += step;
                     continue;
@@ -762,8 +779,7 @@ fn expand_config_args(args: &[String]) -> Result<(Vec<String>, Vec<String>), Opt
         }
         i += step;
     }
-    config_tokens.extend(cli_tokens);
-    Ok((config_tokens, config_files))
+    Ok((config_entries, cli_tokens, config_files))
 }
 
 fn config_arg_path<'a>(
@@ -849,8 +865,8 @@ pub fn parse_args_on(args: &[String], host: Host) -> ParseOutcome {
         opts.emulate_pids_all = true;
     }
     opts.log = 1;
-    let (expanded, config_files) = match expand_config_args(args) {
-        Ok(pair) => pair,
+    let (config_entries, cli_tokens, config_files) = match extract_config_args(args) {
+        Ok(triple) => triple,
         Err(error) => {
             return ParseOutcome {
                 options: opts,
@@ -861,15 +877,20 @@ pub fn parse_args_on(args: &[String], host: Host) -> ParseOutcome {
     };
     opts.config_files = config_files;
     let mut parser = Parser {
-        args: &expanded,
+        args: &cli_tokens,
+        raw_args: args,
         opts,
         warnings: Vec::new(),
         is_log: false,
         disabled: [false; MAX_ADAPTERS],
         allocated: [false; MAX_ADAPTERS],
         slave_master: [-1; MAX_ADAPTERS],
+        config_toggles: ConfigOverrides::default(),
     };
-    let error = match parser.run() {
+    let error = match parser
+        .apply_config_entries(&config_entries)
+        .and_then(|()| parser.run())
+    {
         // The C++ binary exits inside the getopt loop for -h/-v, before the
         // post-loop bind resolution.
         Ok(()) if !parser.opts.help && !parser.opts.version => {
@@ -891,6 +912,72 @@ pub fn parse_args_on(args: &[String], host: Host) -> ParseOutcome {
 }
 
 impl Parser<'_> {
+    fn apply_config_entries(
+        &mut self,
+        entries: &[crate::config_file::ConfigEntry],
+    ) -> Result<(), OptError> {
+        for entry in entries {
+            match &entry.value {
+                crate::config_file::ConfigValue::Bool(enabled) => {
+                    self.apply_config_bool(entry.id, *enabled);
+                }
+                crate::config_file::ConfigValue::Value(value) => {
+                    if entry.id == OptId::CiPlus {
+                        self.opts.ci_plus_mode = CiPlusMode::Auto;
+                        self.parse_ci_plus_mode(value)?;
+                        self.config_toggles.ci_plus = true;
+                    } else {
+                        self.apply(entry.id, Some(value))?;
+                    }
+                }
+            }
+        }
+        Ok(())
+    }
+
+    /// Applies an absolute boolean config directive (last-value-wins across files).
+    fn apply_config_bool(&mut self, id: OptId, on: bool) {
+        match id {
+            OptId::Foreground => self.opts.daemon = i32::from(!on),
+            OptId::DisableDvb => self.opts.disable_dvb = on,
+            OptId::DisableSsdp => self.opts.disable_ssdp = on,
+            OptId::SendAllEcm => self.opts.send_all_ecm = i32::from(on),
+            OptId::NoPidsAll => self.opts.emulate_pids_all = on,
+            OptId::SatipTcp => self.opts.satip_rtsp_over_tcp = u8::from(on),
+            OptId::CamMenu => self.opts.cam_menu = on,
+            OptId::CamEcmTrace => self.opts.cam_ecm_trace = on,
+            OptId::CamRecoveryNoZapGuard => self.opts.cam_recovery_no_zap_guard = on,
+            OptId::CamRecoveryReset => self.opts.cam_recovery_reset = on,
+            OptId::HwDescrambler => self.opts.hw_descrambler = on,
+            OptId::EnigmaDdci => self.opts.enigma_ddci = on,
+            OptId::Syslog => {
+                self.opts.slog = u32::from(on);
+                self.config_toggles.syslog = true;
+            }
+            OptId::Ipv6 => {
+                let prev = self.opts.use_ipv4_only;
+                self.opts.use_ipv4_only = i32::from(!on);
+                if on && prev != 0 {
+                    ms_log::log0!("IPv6 mode is enabled");
+                }
+                self.config_toggles.ipv6 = true;
+            }
+            OptId::DropEncrypted => {
+                self.opts.drop_encrypted = if on {
+                    DropEncrypted::Send
+                } else {
+                    DropEncrypted::Drop
+                };
+                self.config_toggles.drop_encrypted = true;
+            }
+            OptId::DisablePmtScan => {
+                self.opts.pmt_scan = i32::from(!on);
+                self.config_toggles.disable_pmt_scan = true;
+            }
+            _ => {}
+        }
+    }
+
     fn run(&mut self) -> Result<(), OptError> {
         let mut i = 0;
         while i < self.args.len() {
@@ -1087,7 +1174,13 @@ impl Parser<'_> {
                     }
                 }
             }
-            OptId::Syslog => self.opts.slog += 1,
+            OptId::Syslog => {
+                if self.config_toggles.syslog {
+                    self.opts.slog = 0;
+                    self.config_toggles.syslog = false;
+                }
+                self.opts.slog += 1;
+            }
             OptId::LogFile => self.opts.log_file = value.into(),
             OptId::LogMaxSize => self.opts.log_max_size = value.parse::<u64>().unwrap_or(0),
             OptId::LogRemote => self.opts.log_remote = Some(value.into()),
@@ -1127,6 +1220,10 @@ impl Parser<'_> {
             OptId::HttpPort => self.opts.http_port = c_atoi(value) as u32,
             OptId::UdpPort => self.opts.start_rtp = c_atoi(value) as u32,
             OptId::Ipv6 => {
+                if self.config_toggles.ipv6 {
+                    self.opts.use_ipv4_only = 1;
+                    self.config_toggles.ipv6 = false;
+                }
                 self.opts.use_ipv4_only = 1 - self.opts.use_ipv4_only;
                 if self.opts.use_ipv4_only == 0 {
                     // minisatip.cpp:819-820.
@@ -1222,6 +1319,10 @@ impl Parser<'_> {
             OptId::DocumentRoot => self.opts.document_root = value.into(),
             OptId::CacheDir => self.opts.cache_dir = value.into(),
             OptId::DropEncrypted => {
+                if self.config_toggles.drop_encrypted {
+                    self.opts.drop_encrypted = DropEncrypted::Drop;
+                    self.config_toggles.drop_encrypted = false;
+                }
                 self.opts.drop_encrypted = match self.opts.drop_encrypted {
                     DropEncrypted::Drop => DropEncrypted::Send,
                     DropEncrypted::Send => DropEncrypted::Stuff,
@@ -1247,10 +1348,22 @@ impl Parser<'_> {
                 }
             }
             OptId::AbsoluteSrc => self.parse_absolute_sources(value),
-            OptId::DisablePmtScan => self.opts.pmt_scan = 1 - self.opts.pmt_scan,
+            OptId::DisablePmtScan => {
+                if self.config_toggles.disable_pmt_scan {
+                    self.opts.pmt_scan = 1;
+                    self.config_toggles.disable_pmt_scan = false;
+                }
+                self.opts.pmt_scan = 1 - self.opts.pmt_scan;
+            }
             OptId::CaPin => self.parse_ca_pins(value),
             OptId::Ci => self.parse_force_ci(value),
-            OptId::CiPlus => self.parse_ci_plus_mode(value),
+            OptId::CiPlus => {
+                if self.config_toggles.ci_plus {
+                    self.opts.ci_plus_mode = CiPlusMode::Auto;
+                    self.config_toggles.ci_plus = false;
+                }
+                self.parse_ci_plus_mode(value)?;
+            }
             OptId::CiPlusCerts => self.parse_ci_plus_certs(value),
             OptId::CiPlusRecovery => {
                 self.opts.ci_plus_recovery = parse_int(value, 0).max(0);
@@ -1959,28 +2072,32 @@ impl Parser<'_> {
         }
     }
 
-    fn parse_ci_plus_mode(&mut self, value: &str) {
+    fn parse_ci_plus_mode(&mut self, value: &str) -> Result<(), OptError> {
         let trimmed = value.trim();
         match trimmed.to_ascii_lowercase().as_str() {
             "auto" => {
                 self.opts.ci_plus_mode = CiPlusMode::Auto;
-                return;
+                return Ok(());
             }
             "off" | "none" => {
                 self.opts.ci_plus_mode = CiPlusMode::Off;
                 ms_log::log!("Disabling CI+ on all adapters");
-                return;
+                return Ok(());
             }
             _ => {}
         }
         let mut parsed = Vec::new();
         for token in split_terms(trimmed, ',') {
             let Some((start, end)) = parse_strict_adapter_range(token) else {
-                ms_log::log!(
-                    "Invalid --ci-plus value '{}', expected auto, off, or adapter list (e.g. 8 or 8-9)",
-                    value
+                let message = format!(
+                    "Invalid --ci-plus value '{value}', expected auto, off, or adapter list (e.g. 8 or 8-9)"
                 );
-                return;
+                ms_log::log!("{message}");
+                return Err(OptError::InvalidValue {
+                    option: "--ci-plus".into(),
+                    message,
+                    show_usage: true,
+                });
             };
             for adapter in range_bounds(start, end) {
                 let id = adapter as u8;
@@ -1990,11 +2107,15 @@ impl Parser<'_> {
             }
         }
         if parsed.is_empty() {
-            ms_log::log!(
-                "Invalid --ci-plus value '{}', expected auto, off, or adapter list (e.g. 8 or 8-9)",
-                value
+            let message = format!(
+                "Invalid --ci-plus value '{value}', expected auto, off, or adapter list (e.g. 8 or 8-9)"
             );
-            return;
+            ms_log::log!("{message}");
+            return Err(OptError::InvalidValue {
+                option: "--ci-plus".into(),
+                message,
+                show_usage: true,
+            });
         }
         for &adapter in &parsed {
             ms_log::log!("Allowing CI+ on CA {}", adapter);
@@ -2009,6 +2130,7 @@ impl Parser<'_> {
             }
             mode => *mode = CiPlusMode::Slots(parsed),
         }
+        Ok(())
     }
 
     fn parse_ci_plus_certs(&mut self, value: &str) {
@@ -2101,7 +2223,7 @@ impl Parser<'_> {
         };
         self.opts.bind = bind;
         self.opts.bind_http = bind_http;
-        self.opts.command_line = self.args.join(" ");
+        self.opts.command_line = self.raw_args.join(" ");
         Ok(())
     }
 }

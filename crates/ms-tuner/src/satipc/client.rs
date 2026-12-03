@@ -871,6 +871,10 @@ impl Client {
             );
             return aid + 100;
         }
+        if self.apid.len() >= MAX_PIDS {
+            self.force_pids = true;
+            return aid + 100;
+        }
         self.apid.push(pid);
         aid + 100
     }
@@ -902,6 +906,10 @@ impl Client {
                 pid,
                 self.apid.len()
             );
+            return 0;
+        }
+        if self.dpid.len() >= MAX_PIDS {
+            self.force_pids = true;
             return 0;
         }
         self.dpid.push(pid);
@@ -1032,7 +1040,7 @@ impl Client {
     pub fn s2_url(&self) -> String {
         let tp = &self.tp;
         let mut url = String::new();
-        if tp.src_specified {
+        if tp.src_specified && tp.src != 0 {
             let _ = write!(url, "src={}", tp.src);
         }
         if self.satip_fe > 0 {
@@ -1056,7 +1064,7 @@ impl Client {
                 pol_name(tp.pol)
             },
         );
-        if tp.sr != 0 {
+        if tp.sr_specified || tp.sr != 0 {
             let _ = write!(url, "&sr={}", tp.sr / 1000);
         }
         fill_str(&mut url, "fec", tp.fec_specified.then(|| fec_name(tp.fec)));
@@ -1082,7 +1090,7 @@ impl Client {
         if self.satip_fe > 0 {
             let _ = write!(url, "&fe={}", self.satip_fe);
         }
-        if tp.sr != 0 {
+        if tp.sr_specified || tp.sr != 0 {
             let _ = write!(url, "&sr={}", tp.sr / 1000);
         }
         fill_str(&mut url, "msys", delsys_name_opt(tp.msys));

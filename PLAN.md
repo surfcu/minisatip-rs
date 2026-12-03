@@ -504,7 +504,12 @@ Unvalidated rows must be called out in release notes.
   (`DEV-303`–`DEV-311`, upstream `#1580`/`#1584`/`#1585`/`#1586` sync, data-plane CPU & lazy-memory
   optimization, 7-target static `musl` release pipeline, cutting `v0.2.0-rc.1`) ahead of the
   upstream-vs-separate decision.
-- **Last session (2026-12-02/03, upstream sync `#1580`–`#1586`, release packaging, M10 ops endpoints & config, `v0.2.0-rc.1`):** merged & pushed to `origin/main` (`af35a13`..`0165d33`):
+- **Last session (2026-12-03, full audit hardening pass `DEV-312` on `rs/ergo-review-fixes`):**
+  Applied all **4 HIGH** and **34 MEDIUM** findings from the workspace audit on top of `origin/main` (`d1e3fe4`):
+  - **Config/PSI/TS (`S1-01`..`S1-08`):** config boolean last-value-wins + CLI `--ci-plus` replacement, `command_line` preservation, fail-closed `--ci-plus`, strict PAT multiple-of-4/length validation before PMT mutation, and TS section continuation/PUSI sync fixes (`ms-config`, `ms-psi`, `ms-sched`, `ms-ts`).
+  - **Networking/Tuners/Harness (`S2-01`..`S3-09`):** DESCRIBE 999 B cap, numeric `stream=` validation, `normalize_dvb_parameters`, `DEV-040`/`DEV-075` parity (`""` unspecified, `sr_specified`, preserving `freq`/`src` on `0`), `destination=`/header caps, `signal_read` standby reset, SRT `old_srt` reuse order, `satipc` keepalive/datagram bounds & `>= MAX_PIDS`, `linux_dvb` `old_*` copy, and `ms-harness` (`Step::Silence` residual bytes, `TcpPairLease`, bounded `Seams` loop budget, `payload=` hash + updated goldens).
+  - **CA/CI+/DDCI/Runtime (`S4-02`..`S6-06`):** CI+ `DHPM` `[2, DH_P - 2]` range check & `Signature_B` RSA-PSS verification (+ `ms-fakecam` signing), `ddci::create_pmt` dropped PID-0 filtering and `pcr_pid` reset, `UnavailableTuner` `set_disabled`, `Scheduler::remove_adapter` permanent filter/PMT cleanup, `sync_output` `refresh_sequence`, transient `accept_loop` recovery, `Worker::add_pmt` missing-`capmt` retry, bounded `Dvbca::drop` join, `Notice::InitFailed` clearing optimistic DDCI `cam.enabled`, `EnigmaDdciReader::set_pids` ioctl error propagation, and `linux::DdciReader` partial-TS retention (`DEV-312`).
+- **Previous session (2026-12-02/03, upstream sync `#1580`–`#1586`, release packaging, M10 ops endpoints & config, `v0.2.0-rc.1`):** merged & pushed to `origin/main` (`af35a13`..`0165d33`):
   - Synced upstream `catalinii/minisatip` bugfixes (`490b1c4`, `DEV-308`): `#1580` (all-PID CC sum),
     `#1584` (CI+ `verify_cb`), `#1585` (`-c`/`-B`/DDCI bounds), and `#1586` (`CaSink::close_dev`
     per-CA `tables_close_device` dispatch across `Scheduler`, `PolicySink`, `Offering`, `HwSink`,

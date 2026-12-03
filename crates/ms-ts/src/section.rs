@@ -62,15 +62,56 @@ impl SectionAssembler {
             return None;
         }
 
-        let payload = ts.payload()?;
+        let Some(payload) = ts.payload() else {
+            if ts.pusi() {
+                self.reset();
+            }
+            return None;
+        };
         let start = if ts.pusi() {
-            let pointer = *payload.first()? as usize;
-            1 + pointer
+            let Some(&pointer) = payload.first() else {
+                self.reset();
+                return None;
+            };
+            1 + pointer as usize
         } else {
             0
         };
-        let bytes = payload.get(start..)?;
-        if bytes.len() < 4 || self.pos + bytes.len() > MAX_SECTION_SIZE {
+        let Some(bytes) = payload.get(start..) else {
+            self.reset();
+            return None;
+        };
+        if bytes.is_empty() {
+            if ts.pusi() {
+                self.reset();
+            }
+            return None;
+        }
+        if self.expected == 0 && self.pos + bytes.len() >= 3 {
+            let b1 = if self.pos > 1 {
+                self.buf[1]
+            } else {
+                bytes[1 - self.pos]
+            };
+            let b2 = if self.pos > 2 {
+                self.buf[2]
+            } else {
+                bytes[2 - self.pos]
+            };
+            let expected = 3 + (((b1 & 0x0F) as usize) << 8) + b2 as usize;
+            if !(3..=MAX_SECTION_SIZE).contains(&expected) {
+                self.reset();
+                return None;
+            }
+            self.expected = expected;
+        }
+        let copy_len = if self.expected > 0 {
+            bytes.len().min(self.expected.saturating_sub(self.pos))
+        } else {
+            bytes.len()
+        };
+        if self.pos + copy_len > MAX_SECTION_SIZE {
+            self.reset();
             ms_log::log_and_return!(
                 None,
                 "assemble_packet: len {} not valid for pid {} [{:02X} {:02X} {:02X} {:02X} {:02X} {:02X}]",
@@ -84,19 +125,10 @@ impl SectionAssembler {
                 packet[5]
             );
         }
-        self.buf[self.pos..self.pos + bytes.len()].copy_from_slice(bytes);
-        self.pos += bytes.len();
+        self.buf[self.pos..self.pos + copy_len].copy_from_slice(&bytes[..copy_len]);
+        self.pos += copy_len;
 
-        if self.expected == 0 {
-            if self.pos < 3 {
-                return None;
-            }
-            self.expected = 3 + (((self.buf[1] & 0x0F) as usize) << 8) + self.buf[2] as usize;
-            if self.expected > MAX_SECTION_SIZE {
-                return None;
-            }
-        }
-        if self.pos < self.expected {
+        if self.expected == 0 || self.pos < self.expected {
             return None;
         }
         if self.check_crc && !crc_ok(&self.buf, self.expected) {
@@ -122,6 +154,7 @@ impl SectionAssembler {
                 );
                 ms_log::hexdump!("packet failed CRC ", &self.buf[..len]);
             }
+            self.reset();
             return None;
         }
         let len = self.expected;
@@ -145,16 +178,21 @@ impl SectionAssembler {
         }
 
         let Some(payload) = ts.payload() else {
+            if ts.pusi() {
+                self.reset();
+            }
             return;
         };
         let mut index = if ts.pusi() {
             // A PUSI packet whose adaptation field fills it has no pointer_field.
             let Some(&pointer) = payload.first() else {
+                self.reset();
                 return;
             };
             let pointer = pointer as usize;
             let start = 1 + pointer;
             if start > payload.len() {
+                self.reset();
                 return;
             }
             start
@@ -165,8 +203,7 @@ impl SectionAssembler {
         while index < payload.len() {
             let byte = payload[index];
             if self.pos == 0 && byte == 0xFF {
-                self.clear_section();
-                self.synced = false;
+                self.reset();
                 return;
             }
             if self.pos >= MAX_SECTION_SIZE {
@@ -191,7 +228,15 @@ impl SectionAssembler {
                     on_section(&self.buf[..len]);
                 }
                 self.clear_section();
+                if !ts.pusi() {
+                    self.synced = false;
+                    return;
+                }
             }
+        }
+        // A new section in a later packet requires PUSI=1; do not stay synced at pos 0.
+        if self.pos == 0 {
+            self.synced = false;
         }
     }
 
@@ -298,5 +343,84 @@ mod tests {
         assert!(!asm.is_synced());
         assert_eq!(asm.assemble_packet(&p2), None);
         assert_eq!(asm.data(), &sec[..]);
+    }
+
+    #[test]
+    fn assemble_packet_accepts_near_limit_section_and_short_continuation() {
+        // 3950-byte section: fits inside MAX_SECTION_SIZE (4000) with 2-byte final fragment.
+        let total = 3950usize;
+        let sec_len = total - 3;
+        let mut sec = vec![0xAAu8; total];
+        sec[0] = 0x42;
+        sec[1] = 0xB0 | ((sec_len >> 8) as u8 & 0x0F);
+        sec[2] = sec_len as u8;
+        let crc = crc32_mpeg2(&sec[..total - 4]);
+        sec[total - 4..].copy_from_slice(&crc.to_be_bytes());
+
+        let mut asm = SectionAssembler::new(true);
+        let mut off = 0usize;
+        let mut out_len = None;
+        while off < total {
+            let mut pkt = [0xFFu8; 188];
+            let pusi = off == 0;
+            pkt[0] = 0x47;
+            pkt[1] = if pusi { 0x40 } else { 0x00 };
+            pkt[2] = 0x11;
+            pkt[3] = 0x10;
+            let start = if pusi {
+                pkt[4] = 0x00;
+                5
+            } else {
+                4
+            };
+            let take = (188 - start).min(total - off);
+            pkt[start..start + take].copy_from_slice(&sec[off..off + take]);
+            off += take;
+            if let Some(done) = asm.assemble_packet(&pkt) {
+                out_len = Some(done.len());
+            }
+        }
+        assert_eq!(out_len, Some(total));
+    }
+
+    #[test]
+    fn push_clears_sync_on_exact_boundary_and_malformed_pusi() {
+        let mut sec = vec![0x00u8; 183];
+        let sec_len = sec.len() - 3;
+        sec[0] = 0x42;
+        sec[1] = 0xB0 | ((sec_len >> 8) as u8 & 0x0F);
+        sec[2] = sec_len as u8;
+        let crc = crc32_mpeg2(&sec[..sec.len() - 4]);
+        let end = sec.len();
+        sec[end - 4..].copy_from_slice(&crc.to_be_bytes());
+
+        // Packet 1 fills the entire payload with one exact 183-byte section.
+        let mut p1 = [0xFFu8; 188];
+        p1[..5].copy_from_slice(&[0x47, 0x40, 0x11, 0x10, 0x00]);
+        p1[5..188].copy_from_slice(&sec);
+
+        // Packet 2 has PUSI=0 carrying a forged valid section; must be ignored.
+        let mut forged = [0x42u8, 0xB0, 0x05, 0x00, 0x01, 0x00, 0x00, 0x00];
+        let fcrc = crc32_mpeg2(&forged[..4]);
+        forged[4..8].copy_from_slice(&fcrc.to_be_bytes());
+        let mut p2 = [0xFFu8; 188];
+        p2[..4].copy_from_slice(&[0x47, 0x00, 0x11, 0x11]);
+        p2[4..12].copy_from_slice(&forged);
+
+        let mut asm = SectionAssembler::new(true);
+        let mut seen = Vec::new();
+        asm.push(&p1, &mut |s| seen.push(s.to_vec()));
+        assert_eq!(seen.len(), 1);
+        assert!(!asm.is_synced());
+        asm.push(&p2, &mut |s| seen.push(s.to_vec()));
+        assert_eq!(seen.len(), 1);
+
+        // Malformed PUSI with out-of-range pointer_field must also drop sync.
+        let mut bad_pusi = [0xFFu8; 188];
+        bad_pusi[..5].copy_from_slice(&[0x47, 0x40, 0x11, 0x12, 250]);
+        asm.push(&bad_pusi, &mut |s| seen.push(s.to_vec()));
+        assert!(!asm.is_synced());
+        asm.push(&p2, &mut |s| seen.push(s.to_vec()));
+        assert_eq!(seen.len(), 1);
     }
 }

@@ -9,8 +9,27 @@ use crate::parse::{ArgKind, OptId, find_compiled_option, option_exists_any_build
 /// Upper bound on config file size (1 MiB) to guard against device/binary inputs.
 const MAX_CONFIG_BYTES: u64 = 1024 * 1024;
 
+/// A parsed directive from a `--config` file preserving explicit boolean `false`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct ConfigEntry {
+    pub id: OptId,
+    pub long: &'static str,
+    pub value: ConfigValue,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) enum ConfigValue {
+    Bool(bool),
+    Value(String),
+}
+
 /// Reads `path` from disk and parses it into synthetic `--long [value]` tokens.
 pub fn load_file(path: &str) -> Result<Vec<String>, OptError> {
+    Ok(entries_to_tokens(&load_entries(path)?))
+}
+
+/// Reads `path` from disk and parses it into typed config entries.
+pub(crate) fn load_entries(path: &str) -> Result<Vec<ConfigEntry>, OptError> {
     let file = fs::File::open(path).map_err(|err| OptError::InvalidValue {
         option: "--config".into(),
         message: format!("cannot read config file '{path}': {err}"),
@@ -36,12 +55,49 @@ pub fn load_file(path: &str) -> Result<Vec<String>, OptError> {
         message: format!("config file '{path}' is not valid UTF-8"),
         show_usage: false,
     })?;
-    parse_str(&contents, path)
+    parse_entries(&contents, path)
 }
 
 /// Parses config file text into synthetic `--long [value]` argv tokens.
 pub fn parse_str(contents: &str, source: &str) -> Result<Vec<String>, OptError> {
+    Ok(entries_to_tokens(&parse_entries(contents, source)?))
+}
+
+/// Converts typed config entries to CLI tokens, resolving repeated booleans last-wins.
+fn entries_to_tokens(entries: &[ConfigEntry]) -> Vec<String> {
+    let mut last_bool: Vec<(OptId, usize, bool)> = Vec::new();
+    for (idx, entry) in entries.iter().enumerate() {
+        if let ConfigValue::Bool(enabled) = entry.value {
+            if let Some(slot) = last_bool.iter_mut().find(|(id, _, _)| *id == entry.id) {
+                *slot = (entry.id, idx, enabled);
+            } else {
+                last_bool.push((entry.id, idx, enabled));
+            }
+        }
+    }
     let mut tokens = Vec::new();
+    for (idx, entry) in entries.iter().enumerate() {
+        match &entry.value {
+            ConfigValue::Bool(_) => {
+                if last_bool
+                    .iter()
+                    .any(|(id, last_idx, on)| *id == entry.id && *last_idx == idx && *on)
+                {
+                    tokens.push(format!("--{}", entry.long));
+                }
+            }
+            ConfigValue::Value(v) => {
+                tokens.push(format!("--{}", entry.long));
+                tokens.push(v.clone());
+            }
+        }
+    }
+    tokens
+}
+
+/// Parses config file text into typed directives preserving explicit `false` values.
+pub(crate) fn parse_entries(contents: &str, source: &str) -> Result<Vec<ConfigEntry>, OptError> {
+    let mut entries = Vec::new();
     for (idx, raw_line) in contents.lines().enumerate() {
         let line_no = idx + 1;
         let line = if line_no == 1 {
@@ -93,7 +149,11 @@ pub fn parse_str(contents: &str, source: &str) -> Result<Vec<String>, OptError> 
         let (had_eq, value) = parse_value(rest, source, line_no)?;
         match spec.kind {
             ArgKind::None => match value {
-                None if !had_eq => tokens.push(format!("--{}", spec.long)),
+                None if !had_eq => entries.push(ConfigEntry {
+                    id: spec.id,
+                    long: spec.long,
+                    value: ConfigValue::Bool(true),
+                }),
                 None => {
                     return Err(syntax_err(
                         source,
@@ -102,8 +162,11 @@ pub fn parse_str(contents: &str, source: &str) -> Result<Vec<String>, OptError> 
                     ));
                 }
                 Some(v) => match parse_bool(&v) {
-                    Some(true) => tokens.push(format!("--{}", spec.long)),
-                    Some(false) => {}
+                    Some(enabled) => entries.push(ConfigEntry {
+                        id: spec.id,
+                        long: spec.long,
+                        value: ConfigValue::Bool(enabled),
+                    }),
                     None => {
                         return Err(syntax_err(
                             source,
@@ -116,10 +179,11 @@ pub fn parse_str(contents: &str, source: &str) -> Result<Vec<String>, OptError> 
                 },
             },
             ArgKind::Required => match value {
-                Some(v) => {
-                    tokens.push(format!("--{}", spec.long));
-                    tokens.push(v);
-                }
+                Some(v) => entries.push(ConfigEntry {
+                    id: spec.id,
+                    long: spec.long,
+                    value: ConfigValue::Value(v),
+                }),
                 None => {
                     return Err(syntax_err(
                         source,
@@ -130,7 +194,7 @@ pub fn parse_str(contents: &str, source: &str) -> Result<Vec<String>, OptError> 
             },
         }
     }
-    Ok(tokens)
+    Ok(entries)
 }
 
 fn parse_section_header(line: &str, source: &str, line_no: usize) -> Result<(), OptError> {

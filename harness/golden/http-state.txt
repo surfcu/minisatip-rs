@@ -110,7 +110,7 @@ RTP-Info: url=rtsp://127.0.0.1:<RTSP>/stream=1;seq=<SEQ>;rtptime=<RTPTIME>
 Range: npt=0.000-
 == 5 capture u1
 rtp: version=2 pt=33 ssrc=constant seq_gaps=0 bad_payload=0
-ts: period=complete packets=5 sync_errors=0 cc_errors=0 order=7c565ac8309b7b5a
+ts: period=complete packets=5 sync_errors=0 cc_errors=0 order=7c565ac8309b7b5a payload=e167308a01d543b4
 pid 0x0000 packets=2 scrambled=0
 pid 0x0011 packets=1 scrambled=0
 pid 0x0100 packets=2 scrambled=0

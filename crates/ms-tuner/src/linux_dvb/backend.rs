@@ -353,12 +353,13 @@ impl<D: DvbDevice> LinuxDvbTuner<D> {
         self.state.old_hiband = slot.state.hiband;
         self.state.old_diseqc = slot.state.diseqc;
         let ret = self.state.tune(&mut self.dev, tp);
+        // Sync switch cache unconditionally: setup_switch mutates hardware before later failures.
+        slot.state = SwitchState {
+            pol: self.state.old_pol,
+            hiband: self.state.old_hiband,
+            diseqc: self.state.old_diseqc,
+        };
         if ret >= 0 {
-            slot.state = SwitchState {
-                pol: self.state.old_pol,
-                hiband: self.state.old_hiband,
-                diseqc: self.state.old_diseqc,
-            };
             slot.master_active = true;
         }
         ret

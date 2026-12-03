@@ -38,6 +38,9 @@ impl Pat {
         let payload = section
             .get(8..header.payload_end())
             .ok_or(PsiError::Truncated)?;
+        if !payload.len().is_multiple_of(4) {
+            return Err(PsiError::Truncated);
+        }
         let mut entries = Vec::with_capacity(payload.len() / 4);
         for entry in payload.as_chunks::<4>().0 {
             entries.push(PatEntry {
@@ -126,5 +129,14 @@ mod tests {
             Err(PsiError::CrcMismatch)
         );
         assert!(Pat::parse(&section, CrcCheck::Skip).is_ok());
+    }
+
+    #[test]
+    fn rejects_non_multiple_of_four_payload() {
+        let malformed = build_section(PAT_TABLE_ID, 0x1234, 1, &[0x00, 0x01]);
+        assert_eq!(
+            Pat::parse(&malformed, CrcCheck::Verify),
+            Err(PsiError::Truncated)
+        );
     }
 }

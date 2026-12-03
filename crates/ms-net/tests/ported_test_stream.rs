@@ -879,7 +879,7 @@ fn describe_dvb_s2_stream_with_pids() {
         sdp,
         "v=0\r\no=- 0000001000 0000001000 IN IP4 127.0.0.1\r\ns=SatIPServer:1 1,0,0\r\nt=0 0\r\n\
          m=video 0 RTP/AVP 33\r\nc=IN IP4 0.0.0.0\r\na=control:stream=1\r\n\
-         a=fmtp:33 ver=1.0;src=1;tuner=1,255,1,15,11362,h,dvbs2,auto,auto,auto,22000,auto;pids=0,16\r\n\
+         a=fmtp:33 ver=1.0;src=1;tuner=1,255,1,15,11362,h,dvbs2,8psk,,,22000,;pids=0,16\r\n\
          b=AS:5000\r\na=sendonly\r\n"
     );
 }
@@ -902,7 +902,7 @@ fn describe_fractional_dvbs_frequency_truncates_to_khz() {
         sdp,
         "v=0\r\no=- 0000001000 0000001000 IN IP4 127.0.0.1\r\ns=SatIPServer:1 1,0,0\r\nt=0 0\r\n\
          m=video 0 RTP/AVP 33\r\nc=IN IP4 0.0.0.0\r\na=control:stream=1\r\n\
-         a=fmtp:33 ver=1.0;src=1;tuner=1,255,1,15,11361,h,dvbs2,auto,auto,auto,22000,auto;pids=0\r\n\
+         a=fmtp:33 ver=1.0;src=1;tuner=1,255,1,15,11361,h,dvbs2,8psk,,,22000,;pids=0\r\n\
          b=AS:5000\r\na=sendonly\r\n"
     );
 }
@@ -926,7 +926,7 @@ fn describe_fractional_dvbt_frequency_matches_cpp_rounding() {
         sdp,
         "v=0\r\no=- 0000001000 0000001000 IN IP4 127.0.0.1\r\ns=SatIPServer:1 0,1,0\r\nt=0 0\r\n\
          m=video 0 RTP/AVP 33\r\nc=IN IP4 0.0.0.0\r\na=control:stream=1\r\n\
-         a=fmtp:33 ver=1.1;tuner=1,255,1,15,474.17,8,dvbt2,auto,auto,auto,auto,,0,0;pids=0\r\n\
+         a=fmtp:33 ver=1.1;tuner=1,255,1,15,474.17,8,dvbt2,,,,,,0,0;pids=0\r\n\
          b=AS:5000\r\na=sendonly\r\n"
     );
 }
@@ -949,7 +949,7 @@ fn describe_dvb_t2_stream() {
         sdp,
         "v=0\r\no=- 0000001000 0000001000 IN IP4 127.0.0.1\r\ns=SatIPServer:1 0,1,0\r\nt=0 0\r\n\
          m=video 0 RTP/AVP 33\r\nc=IN IP4 0.0.0.0\r\na=control:stream=1\r\n\
-         a=fmtp:33 ver=1.1;tuner=1,255,1,15,538.00,8,dvbt2,auto,auto,auto,auto,,0,0;pids=0\r\n\
+         a=fmtp:33 ver=1.1;tuner=1,255,1,15,538.00,8,dvbt2,,,,,,0,0;pids=0\r\n\
          b=AS:5000\r\na=sendonly\r\n"
     );
 }
@@ -972,7 +972,7 @@ fn describe_dvb_c_stream() {
         sdp,
         "v=0\r\no=- 0000001000 0000001000 IN IP4 127.0.0.1\r\ns=SatIPServer:1 0,0,1\r\nt=0 0\r\n\
          m=video 0 RTP/AVP 33\r\nc=IN IP4 0.0.0.0\r\na=control:stream=1\r\n\
-         a=fmtp:33 ver=1.2;tuner=1,255,1,15,450.00,8,dvbc,auto,6900,0,,,auto;pids=0,16\r\n\
+         a=fmtp:33 ver=1.2;tuner=1,255,1,15,450.00,8,dvbc,,6900,0,,,;pids=0,16\r\n\
          b=AS:5000\r\na=sendonly\r\n"
     );
 }
@@ -996,7 +996,7 @@ fn describe_stream_pids_all() {
         sdp,
         "v=0\r\no=- 0000001000 0000001000 IN IP4 127.0.0.1\r\ns=SatIPServer:1 1,0,0\r\nt=0 0\r\n\
          m=video 0 RTP/AVP 33\r\nc=IN IP4 0.0.0.0\r\na=control:stream=1\r\n\
-         a=fmtp:33 ver=1.0;src=1;tuner=1,255,1,15,11362,h,dvbs2,auto,auto,auto,22000,auto;pids=all\r\n\
+         a=fmtp:33 ver=1.0;src=1;tuner=1,255,1,15,11362,h,dvbs2,8psk,,,22000,;pids=all\r\n\
          b=AS:5000\r\na=sendonly\r\n"
     );
 }
@@ -1020,7 +1020,7 @@ fn describe_stream_with_no_pids() {
         sdp,
         "v=0\r\no=- 0000001000 0000001000 IN IP4 127.0.0.1\r\ns=SatIPServer:1 1,0,0\r\nt=0 0\r\n\
          m=video 0 RTP/AVP 33\r\nc=IN IP4 0.0.0.0\r\na=control:stream=1\r\n\
-         a=fmtp:33 ver=1.0;src=1;tuner=1,255,1,15,11362,h,dvbs2,auto,auto,auto,22000,auto;pids=none\r\n\
+         a=fmtp:33 ver=1.0;src=1;tuner=1,255,1,15,11362,h,dvbs2,8psk,,,22000,;pids=none\r\n\
          b=AS:5000\r\na=sendonly\r\n"
     );
 }
@@ -1039,7 +1039,7 @@ fn describe_inactive_stream() {
         sdp,
         "v=0\r\no=- 0000001000 0000001000 IN IP4 127.0.0.1\r\ns=SatIPServer:1 1,0,0\r\nt=0 0\r\n\
          m=video 0 RTP/AVP 33\r\nc=IN IP4 0.0.0.0\r\na=control:stream=1\r\n\
-         a=fmtp:33 ver=1.0;src=1;tuner=1,255,1,15,11362,h,dvbs2,auto,auto,auto,22000,auto;pids=0, 16\r\n\
+         a=fmtp:33 ver=1.0;src=1;tuner=1,255,1,15,11362,h,dvbs2,8psk,,,22000,;pids=0, 16\r\n\
          b=AS:5000\r\na=inactive\r\n"
     );
 }
@@ -1075,10 +1075,10 @@ fn describe_multiple_streams() {
         sdp,
         "v=0\r\no=- 0000001234 0000005678 IN IP4 192.168.1.5\r\ns=SatIPServer:1 1,0,0\r\nt=0 0\r\n\
          m=video 5000 RTP/AVP 33\r\nc=IN IP4 0.0.0.0\r\na=control:stream=1\r\n\
-         a=fmtp:33 ver=1.0;src=1;tuner=1,255,1,15,11362,h,dvbs2,auto,auto,auto,22000,auto;pids=0, 16\r\n\
+         a=fmtp:33 ver=1.0;src=1;tuner=1,255,1,15,11362,h,dvbs2,8psk,,,22000,;pids=0, 16\r\n\
          a=inactive\r\n\
          m=video 5002 RTP/AVP 33\r\nc=IN IP4 0.0.0.0\r\na=control:stream=2\r\n\
-         a=fmtp:33 ver=1.0;src=2;tuner=1,255,1,15,12073,v,dvbs2,auto,auto,auto,27500,auto;pids=0\r\n\
+         a=fmtp:33 ver=1.0;src=2;tuner=1,255,1,15,12073,v,dvbs2,8psk,,,27500,;pids=0\r\n\
          a=inactive\r\n"
     );
 }
@@ -1108,7 +1108,49 @@ fn describe_stream_selection_uses_current_session_for_header() {
         sdp,
         "v=0\r\no=- 0000004242 0000004242 IN IP4 127.0.0.1\r\ns=SatIPServer:1 1,0,0\r\nt=0 0\r\n\
          m=video 0 RTP/AVP 33\r\nc=IN IP4 0.0.0.0\r\na=control:stream=2\r\n\
-         a=fmtp:33 ver=1.0;src=2;tuner=1,255,1,15,12073,v,dvbs2,auto,auto,auto,27500,auto;pids=0\r\n\
+         a=fmtp:33 ver=1.0;src=2;tuner=1,255,1,15,12073,v,dvbs2,8psk,,,27500,;pids=0\r\n\
          b=AS:5000\r\na=inactive\r\n"
     );
+}
+
+#[test]
+fn describe_rejects_stream_zero_and_caps_sdp_to_cpp_buffer() {
+    let mut manager = env();
+    manager.set_describe_options(describe_options());
+    let big_pids = (0..500u16)
+        .map(|p| p.to_string())
+        .collect::<Vec<_>>()
+        .join(",");
+    let url = format!("?freq=11362&pol=h&sr=22000&msys=dvbs2&pids={big_pids}");
+    let id = setup(&mut manager, &url);
+    assert_eq!(manager.stream(id).unwrap().params.src, 1);
+    assert!(
+        manager
+            .describe_streams(Some(id), "rtsp://127.0.0.1/stream=0")
+            .is_none()
+    );
+    assert!(
+        manager
+            .describe_streams(Some(id), "rtsp://127.0.0.1/stream=abc")
+            .is_none()
+    );
+    let sdp = manager
+        .describe_streams(None, "rtsp://127.0.0.1/")
+        .expect("sdp");
+    assert!(sdp.len() <= 999, "sdp len {} exceeded 999", sdp.len());
+}
+
+#[test]
+fn resetup_preserves_freq_src_on_zero_and_clears_x_pmt() {
+    let mut manager = env();
+    let id = setup(
+        &mut manager,
+        "?src=2&freq=11362&pol=h&sr=22000&msys=dvbs2&x_pmt=100&pids=0",
+    );
+    assert_eq!(manager.stream(id).unwrap().params.x_pmt, Some(100));
+    manager.setup_stream_request("?freq=0&src=0&pids=16", Some(id), "SETUP");
+    let p = &manager.stream(id).unwrap().params;
+    assert_eq!(p.freq, 11_362_000);
+    assert_eq!(p.src, 2);
+    assert_eq!(p.x_pmt, None);
 }

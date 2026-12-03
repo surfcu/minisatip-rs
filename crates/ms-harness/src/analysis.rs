@@ -19,14 +19,18 @@ pub enum Units<'a> {
 /// CC transitions a replayed file makes by itself: the loop seam of every PID
 /// and the discontinuities already recorded in the file.
 #[derive(Debug, Clone, Default)]
-pub struct Seams(BTreeSet<(u16, u8, u8)>);
+pub struct Seams {
+    file_packets: usize,
+    transitions: BTreeMap<(u16, u8, u8), usize>,
+}
 
 impl Seams {
     pub fn of(file: &[u8]) -> Self {
-        let mut set = BTreeSet::new();
+        let mut transitions: BTreeMap<(u16, u8, u8), usize> = BTreeMap::new();
         let mut first = BTreeMap::new();
         let mut last = BTreeMap::new();
-        for packet in file.as_chunks::<TS>().0 {
+        let chunks = file.as_chunks::<TS>().0;
+        for packet in chunks {
             let Some((pid, cc)) = cc_of(packet) else {
                 continue;
             };
@@ -34,13 +38,19 @@ impl Seams {
             if let Some(previous) = last.insert(pid, cc)
                 && (previous + 1) & 0x0f != cc
             {
-                set.insert((pid, previous, cc));
+                *transitions.entry((pid, previous, cc)).or_default() += 1;
             }
         }
         for (pid, previous) in last {
-            set.insert((pid, previous, first[&pid]));
+            let next = first[&pid];
+            if (previous + 1) & 0x0f != next {
+                *transitions.entry((pid, previous, next)).or_default() += 1;
+            }
         }
-        Self(set)
+        Self {
+            file_packets: chunks.len(),
+            transitions,
+        }
     }
 }
 
@@ -51,20 +61,36 @@ fn cc_of(packet: &[u8]) -> Option<(u16, u8)> {
         .then_some((pid, packet[3] & 0x0f))
 }
 
-/// CC discontinuities, ignoring the transitions listed in `seams`; a real loss
-/// that happens to produce a seam's (pid, last, cc) triple is not counted.
+/// CC discontinuities, ignoring up to one seam budget per captured file loop.
 fn cc_errors(packets: &[&[u8]], seams: &Seams) -> usize {
     let mut errors = 0;
     let mut last_cc: BTreeMap<u16, u8> = BTreeMap::new();
+    let mut seam_used: BTreeMap<(u16, u8, u8), usize> = BTreeMap::new();
+    let max_loops = if seams.file_packets == 0 {
+        0
+    } else {
+        packets.len().div_ceil(seams.file_packets) + 1
+    };
     for packet in packets {
         let Some((pid, cc)) = cc_of(packet) else {
             continue;
         };
         if let Some(last) = last_cc.insert(pid, cc)
             && (last + 1) & 0x0f != cc
-            && !seams.0.contains(&(pid, last, cc))
         {
-            errors += 1;
+            let key = (pid, last, cc);
+            let allowed = seams
+                .transitions
+                .get(&key)
+                .copied()
+                .unwrap_or(0)
+                .saturating_mul(max_loops);
+            let used = seam_used.entry(key).or_default();
+            if *used < allowed {
+                *used += 1;
+            } else {
+                errors += 1;
+            }
         }
     }
     errors
@@ -244,17 +270,27 @@ pub fn summarize(units: &Units<'_>) -> Vec<String> {
         Some((start, end)) => (&good[start..end], "complete"),
         None => (&good[..], "incomplete"),
     };
-    let mut hash = 0xcbf2_9ce4_8422_2325u64;
+    let mut order_hash = 0xcbf2_9ce4_8422_2325u64;
+    let mut payload_hash = 0xcbf2_9ce4_8422_2325u64;
     for packet in window {
         for byte in pid(packet).to_be_bytes() {
-            hash ^= u64::from(byte);
-            hash = hash.wrapping_mul(0x0100_0000_01b3);
+            order_hash ^= u64::from(byte);
+            order_hash = order_hash.wrapping_mul(0x0100_0000_01b3);
+        }
+        payload_hash ^= u64::from(packet[1] & 0x5f);
+        payload_hash = payload_hash.wrapping_mul(0x0100_0000_01b3);
+        payload_hash ^= u64::from(packet[3] & 0xc0);
+        payload_hash = payload_hash.wrapping_mul(0x0100_0000_01b3);
+        for &byte in payload(packet).unwrap_or(&[]) {
+            payload_hash ^= u64::from(byte);
+            payload_hash = payload_hash.wrapping_mul(0x0100_0000_01b3);
         }
     }
     lines.push(format!(
-        "ts: period={state} packets={} sync_errors={sync_errors} cc_errors={cc_errors} order={:016x}",
+        "ts: period={state} packets={} sync_errors={sync_errors} cc_errors={cc_errors} order={:016x} payload={:016x}",
         window.len(),
-        if window.is_empty() { 0 } else { hash }
+        if window.is_empty() { 0 } else { order_hash },
+        if window.is_empty() { 0 } else { payload_hash },
     ));
 
     let mut per_pid: BTreeMap<u16, (usize, usize)> = BTreeMap::new();
@@ -459,7 +495,10 @@ mod tests {
     fn sets_summary_ignores_start_offset_and_loop_seams() {
         let file = recorded();
         let seams = Seams::of(&file);
-        assert!(!seams.0.is_empty(), "the cut length breaks CC at the seam");
+        assert!(
+            !seams.transitions.is_empty(),
+            "the cut length breaks CC at the seam"
+        );
         let a = summarize_sets(&Units::Ts(&looped(&file, 3, 1)), &seams);
         let b = summarize_sets(&Units::Ts(&looped(&file, 200, 2)), &seams);
         assert_eq!(a, b);
@@ -521,5 +560,37 @@ mod tests {
         assert!(lines[0].contains("seq_gaps=1"), "{lines:?}");
         assert!(!lines[1].contains("cc_errors=0"), "{lines:?}");
         assert!(complete(&Units::Rtp(&datagrams), 10_000) || lines[1].contains("incomplete"));
+    }
+
+    #[test]
+    fn summary_payload_hash_catches_payload_corruption() {
+        let base = generate("fta").expect("fta");
+        let mut corrupted = base.clone();
+        for chunk in corrupted.as_chunks_mut::<TS>().0 {
+            if pid(chunk) == 0x101 {
+                chunk[TS - 1] ^= 0x55;
+                break;
+            }
+        }
+        let a = summarize(&Units::Ts(&base));
+        let b = summarize(&Units::Ts(&corrupted));
+        assert_ne!(a[0], b[0], "payload corruption must change summary ts line");
+    }
+
+    #[test]
+    fn seam_budget_rejects_repeated_seam_losses() {
+        let file = recorded();
+        let seams = Seams::of(&file);
+        let (&(seam_pid, last_cc, next_cc), _) = seams.transitions.iter().next().unwrap();
+        let mut spam = Vec::new();
+        for i in 0..20 {
+            let mut p1 = vec![0x47, (seam_pid >> 8) as u8, seam_pid as u8, 0x10 | last_cc];
+            p1.resize(TS, 0xaa + i);
+            let mut p2 = vec![0x47, (seam_pid >> 8) as u8, seam_pid as u8, 0x10 | next_cc];
+            p2.resize(TS, 0xbb + i);
+            spam.extend_from_slice(&p1);
+            spam.extend_from_slice(&p2);
+        }
+        assert!(summarize_sets(&Units::Ts(&spam), &seams)[0].contains("cc_errors=some"));
     }
 }

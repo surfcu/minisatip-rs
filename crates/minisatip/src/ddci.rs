@@ -1210,6 +1210,7 @@ pub mod linux {
     pub struct DdciReader {
         file: File,
         scratch: Vec<u8>,
+        partial: Vec<u8>,
         wake_fd: Option<i32>,
         #[cfg(test)]
         polls: Option<std::sync::Arc<std::sync::atomic::AtomicU64>>,
@@ -1220,6 +1221,7 @@ pub mod linux {
             Self {
                 file,
                 scratch: Vec::new(),
+                partial: Vec::new(),
                 wake_fd: None,
                 #[cfg(test)]
                 polls: None,
@@ -1234,6 +1236,7 @@ pub mod linux {
             Self {
                 file,
                 scratch: Vec::new(),
+                partial: Vec::new(),
                 wake_fd: None,
                 polls: Some(polls),
             }
@@ -1242,6 +1245,7 @@ pub mod linux {
 
     impl Tuner for DdciReader {
         fn tune(&mut self, _params: &TuneParams) -> Result<(), TunerError> {
+            self.partial.clear();
             Ok(())
         }
 
@@ -1271,13 +1275,31 @@ pub mod linux {
         }
 
         fn read(&mut self, buf: &mut TsBuf) -> Result<usize, TunerError> {
+            let mut pushed = 0;
+            if self.partial.len() >= 188 {
+                pushed +=
+                    crate::enigma_ddci::linux::push_aligned_stream(&mut self.partial, &[], buf);
+                if buf.remaining_bytes() < 188 {
+                    return Ok(pushed);
+                }
+            }
             let want = buf.remaining_bytes();
+            if want == 0 {
+                return Ok(pushed);
+            }
             if self.scratch.len() < want {
                 self.scratch.resize(want, 0);
             }
             match self.file.read(&mut self.scratch[..want]) {
-                Ok(n) => Ok(buf.push_data(&self.scratch[..n])),
-                Err(e) if e.kind() == io::ErrorKind::WouldBlock => Ok(0),
+                Ok(n) => {
+                    pushed += crate::enigma_ddci::linux::push_aligned_stream(
+                        &mut self.partial,
+                        &self.scratch[..n],
+                        buf,
+                    );
+                    Ok(pushed)
+                }
+                Err(e) if e.kind() == io::ErrorKind::WouldBlock => Ok(pushed),
                 Err(e) => Err(TunerError::Io(e)),
             }
         }
@@ -2846,5 +2868,40 @@ mod growth_tests {
         assert!(t0.elapsed() >= Duration::from_millis(4));
         assert_eq!(writer.calls, 8);
         assert_eq!(writer.received, payload);
+    }
+
+    #[cfg(all(feature = "linux-dvb", target_os = "linux"))]
+    #[test]
+    fn ddci_reader_carries_partial_packets_across_reads() {
+        use ms_tuner::{TsBuf, Tuner};
+        use std::fs::File;
+        use std::io::Write;
+        use std::os::fd::OwnedFd;
+        use std::os::unix::net::UnixStream;
+
+        let (mut tx, rx) = UnixStream::pair().unwrap();
+        rx.set_nonblocking(true).unwrap();
+        let mut reader = linux::DdciReader::new(File::from(OwnedFd::from(rx)));
+
+        let mut pkt = [0x5Au8; 188];
+        pkt[0] = 0x47;
+        tx.write_all(&pkt[..100]).unwrap();
+        let mut buf = TsBuf::with_packets(2);
+        assert_eq!(reader.read(&mut buf).unwrap(), 0);
+
+        tx.write_all(&pkt[100..]).unwrap();
+        assert_eq!(reader.read(&mut buf).unwrap(), 188);
+        assert_eq!(buf.as_bytes(), &pkt[..]);
+
+        // Unaligned junk + partial tail resets on tune() and resyncs to 0x47.
+        tx.write_all(&pkt[..40]).unwrap();
+        buf.clear();
+        assert_eq!(reader.read(&mut buf).unwrap(), 0);
+        reader.tune(&ms_tuner::TuneParams::default()).unwrap();
+        let mut junk_then_pkt = vec![0xAAu8; 5];
+        junk_then_pkt.extend_from_slice(&pkt);
+        tx.write_all(&junk_then_pkt).unwrap();
+        assert_eq!(reader.read(&mut buf).unwrap(), 188);
+        assert_eq!(buf.as_bytes(), &pkt[..]);
     }
 }

@@ -2095,7 +2095,15 @@ impl Scheduler {
 
     /// Processes a PAT section (`process_pat`).
     pub fn process_pat(&mut self, filter: i32, section: &[u8]) -> i32 {
-        if section.len() < 12 || section[0] != 0 {
+        if section.len() < 12 || section[0] != 0 || !(section.len() - 12).is_multiple_of(4) {
+            return 0;
+        }
+        let declared = 3 + (((section[1] & 0x0F) as usize) << 8) + section[2] as usize;
+        if declared != section.len() {
+            return 0;
+        }
+        let pat_len = section.len() as i32 - 13;
+        if pat_len > 1500 {
             return 0;
         }
         let Ok(slot) = usize::try_from(filter) else {
@@ -2161,7 +2169,6 @@ impl Scheduler {
         self.set_filter_mask(filter, &match_bytes, &match_mask);
         self.set_filter_flags(filter, FILTER_PERMANENT | FILTER_REVERSE | FILTER_CRC);
 
-        let pat_len = section.len() as i32 - 13;
         ms_log::log!(
             "PAT Adapter {}, Transponder ID {}, version {}, len {}",
             aid,
@@ -2169,9 +2176,6 @@ impl Scheduler {
             ver,
             pat_len
         );
-        if pat_len > 1500 {
-            return 0;
-        }
 
         if let Some(adapter) = self.adapters[index].as_mut() {
             adapter.active_pmts = 0;

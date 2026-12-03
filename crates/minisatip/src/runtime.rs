@@ -1380,6 +1380,7 @@ impl Runtime {
             || active_type != stream_type
             || (stream_type == StreamType::RtspSrt && active_srt_sock != srt_sock)
         {
+            self.refresh_sequence(id);
             self.stop_output(id);
             if adapter >= 0 {
                 self.start_output(id, conn_id, peer, writer);
@@ -2679,6 +2680,7 @@ fn spawn_dvb_adapters(
         let mut config = dvb_adapter_config(opts, aid, &frontend.systems, &diseqc);
         config.enabled = selected;
         set_phy_numbers(&mut config, frontend.path_adapter, frontend.path_frontend);
+        let mut open_failed = false;
         let bridge: Box<dyn AdapterTuner> = if selected {
             match LinuxDvbTuner::open_for_adapter(
                 aid as i32,
@@ -2748,6 +2750,7 @@ fn spawn_dvb_adapters(
                 Err(_) => {
                     // `dvb_open_device` logs the open failure itself (dvb.cpp:911).
                     config.enabled = false;
+                    open_failed = true;
                     Box::new(UnavailableTuner)
                 }
             }
@@ -2755,6 +2758,9 @@ fn spawn_dvb_adapters(
             Box::new(UnavailableTuner)
         };
         scheduler.add_adapter(aid, config, bridge);
+        if open_failed {
+            scheduler.set_disabled(aid, true);
+        }
         // Default frontend map: the URL frontend number is 1-based and
         // `get_adapter_nw` reads `fe_map[fe - 1]`, so `?fe=N` selects
         // adapter N-1 unless `-s` installs another map.
@@ -3323,16 +3329,26 @@ fn accept_loop(
                 thread::sleep(ACCEPT_POLL);
             }
             Err(error) => {
-                // socketworks.cpp:551-553.
+                // socketworks.cpp:551-553; keep running on transient accept errors.
                 ms_log::log!(
                     "sockets_accept: failed {}: {}",
                     ms_log::errno(&error),
                     ms_log::strerror(&error)
                 );
-                break;
+                if shutdown.load(Ordering::SeqCst) || is_fatal_accept_error(&error) {
+                    break;
+                }
+                thread::sleep(ACCEPT_POLL);
             }
         }
     }
+}
+
+fn is_fatal_accept_error(error: &io::Error) -> bool {
+    matches!(
+        error.raw_os_error(),
+        Some(libc::EBADF | libc::EINVAL | libc::ENOTSOCK | libc::EOPNOTSUPP)
+    )
 }
 
 fn serve_connection(
@@ -4026,5 +4042,25 @@ mod tests {
             replay_tuner_slots(&empty, &empty_sched, Some(1)),
             (vec![], 1)
         );
+    }
+
+    #[test]
+    fn accept_error_classification_treats_transient_errors_as_recoverable() {
+        for errno in [
+            libc::ECONNABORTED,
+            libc::ECONNRESET,
+            libc::EINTR,
+            libc::EPROTO,
+            libc::EMFILE,
+            libc::ENFILE,
+            libc::ENOMEM,
+            libc::ENOBUFS,
+        ] {
+            let err = io::Error::from_raw_os_error(errno);
+            assert!(!is_fatal_accept_error(&err), "errno {errno} must continue");
+        }
+        for errno in [libc::EBADF, libc::EINVAL, libc::ENOTSOCK, libc::EOPNOTSUPP] {
+            assert!(is_fatal_accept_error(&io::Error::from_raw_os_error(errno)));
+        }
     }
 }

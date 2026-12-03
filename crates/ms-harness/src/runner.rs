@@ -240,12 +240,19 @@ impl Context<'_> {
                 let buffer = self.source(&silence.from)?;
                 thread::sleep(Duration::from_millis(200));
                 client::clear(&buffer);
+                let before = client::with(&buffer, |b| (b.datagrams.len(), b.bytes.len()));
                 thread::sleep(Duration::from_millis(silence.ms));
-                let units = client::with(&buffer, |b| b.datagrams.len() + b.bytes.len());
+                let after = client::with(&buffer, |b| (b.datagrams.len(), b.bytes.len()));
                 self.out
                     .push(format!("== {number} silence {}", silence.from));
-                self.out
-                    .push(if units == 0 { "silent" } else { "not silent" }.to_owned());
+                self.out.push(
+                    if after == before {
+                        "silent"
+                    } else {
+                        "not silent"
+                    }
+                    .to_owned(),
+                );
                 Ok(())
             }
             Step::Close(name) => {

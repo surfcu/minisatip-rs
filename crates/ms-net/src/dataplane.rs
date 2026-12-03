@@ -2033,6 +2033,7 @@ impl DataPlane {
             self.buf.clear();
             self.buf.release_if_empty();
             self.tuner.standby();
+            self.signal_read = false;
             let cc = self.continuity.errors();
             self.last_health_cc = cc;
             self.last_health_locked = None;
@@ -3037,8 +3038,9 @@ mod tests {
             }
         );
 
-        // Idle standby (`Command::Standby`) clears current_locked and bumps unlock_seq.
+        // Idle standby (`Command::Standby`) clears current_locked and keeps it cleared across ticks.
         plane.handle(Command::Standby);
+        plane.timers();
         assert_eq!(
             *lock_counter(&plane.input_health),
             InputHealthSnapshot {

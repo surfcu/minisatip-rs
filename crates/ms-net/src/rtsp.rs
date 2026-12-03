@@ -446,7 +446,12 @@ pub fn parse_transport(value: &str) -> TransportSpec {
         if let Some(destination) = token.strip_prefix("destination=")
             && spec.destination.is_none()
         {
-            spec.destination = Some(destination.to_owned());
+            // Match C++ rtp_prop.dest[64] cap (stream.h:68, stream.cpp:503-508).
+            let mut end = destination.len().min(63);
+            while !destination.is_char_boundary(end) {
+                end -= 1;
+            }
+            spec.destination = Some(destination[..end].to_owned());
         }
         if let Some(number) = token.strip_prefix("interleaved=")
             && spec.interleaved.is_none()

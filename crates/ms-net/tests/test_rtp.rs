@@ -296,7 +296,9 @@ fn dvbs2_params() -> TuneParams {
         sr: 22_000_000,
         src: 1,
         fec: 2,
+        fec_specified: true,
         mtype: 9,
+        mtype_specified: true,
         plts: Some(true),
         ro: Some(0),
         ..TuneParams::default()
@@ -437,10 +439,12 @@ fn describe_dvbt_and_dvbc() {
         freq: 506_000,
         msys: DeliverySystem::DvbT2,
         mtype: 5,
+        mtype_specified: true,
         bw: Some(8_000_000),
         tmode: Some(5),
         gi: Some(0),
         fec: 2,
+        fec_specified: true,
         plp: Some(0),
         ..TuneParams::default()
     };
@@ -461,6 +465,7 @@ fn describe_dvbt_and_dvbc() {
         freq: 346_000,
         msys: DeliverySystem::DvbC,
         mtype: 3,
+        mtype_specified: true,
         sr: 6_900_000,
         specinv: Some(0),
         ..TuneParams::default()

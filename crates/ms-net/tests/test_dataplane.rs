@@ -379,7 +379,7 @@ fn file_replay_to_udp_routes_only_subscribed_pids() {
     assert!(len >= 68);
     assert_eq!(
         desc,
-        "ver=1.0;src=1;tuner=1,255,1,15,11362,h,dvbs2,qpsk,,,22000,none;pids=256"
+        "ver=1.0;src=1;tuner=1,255,1,15,11362,h,dvbs2,,,,22000,;pids=256"
     );
 
     let stats = adapter.query(0).expect("stats for stream 0");

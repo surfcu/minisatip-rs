@@ -130,12 +130,19 @@ impl Filter {
     }
 
     fn process(&mut self, ts: &TsPacket<'_>) {
-        if ts.pusi()
-            && let Some(payload) = ts.payload()
-            && let Some(&pointer) = payload.first()
-            && let Some(section) = payload.get(1 + pointer as usize..)
-        {
-            self.matched = self.matches(section);
+        if ts.pusi() {
+            self.matched = ts
+                .payload()
+                .and_then(|payload| {
+                    payload
+                        .first()
+                        .and_then(|&pointer| payload.get(1 + pointer as usize..))
+                })
+                .is_some_and(|section| self.matches(section));
+            if !self.matched {
+                self.section.reset();
+                return;
+            }
         }
         if !self.matched {
             return;
@@ -344,5 +351,49 @@ mod tests {
         table.process_packet(0, &packet(100));
         table.process_packet(0, &packet(101));
         assert!(table.get(id).unwrap().enabled());
+    }
+
+    #[test]
+    fn malformed_pusi_clears_prior_filter_match() {
+        use std::sync::{Arc, Mutex};
+
+        let hits = Arc::new(Mutex::new(0usize));
+        let hits_cb = Arc::clone(&hits);
+        let mut table = FilterTable::new();
+        let id = table
+            .add_filter(
+                0,
+                0x11,
+                FILTER_CRC,
+                Some(Box::new(move |_, _| *hits_cb.lock().unwrap() += 1)),
+            )
+            .unwrap();
+        let mut f = [0u8; 16];
+        let mut m = [0u8; 16];
+        f[0] = 0x42;
+        m[0] = 0xFF;
+        assert!(table.set_mask(id, &f, &m));
+
+        // First packet matches table_id 0x42 and completes a section.
+        let mut sec = [0x42u8, 0xB0, 0x05, 0x00, 0x01, 0x00, 0x00, 0x00];
+        let crc = crate::crc::crc32_mpeg2(&sec[..4]);
+        sec[4..8].copy_from_slice(&crc.to_be_bytes());
+        let mut p1 = packet(0x11);
+        p1[1] |= 0x40;
+        p1[4] = 0x00;
+        p1[5..13].copy_from_slice(&sec);
+        table.process_packet(0, &p1);
+        assert_eq!(*hits.lock().unwrap(), 1);
+
+        // Malformed PUSI clears matched/synced so a non-PUSI payload cannot inject.
+        let mut bad = packet(0x11);
+        bad[1] |= 0x40;
+        bad[4] = 250;
+        table.process_packet(0, &bad);
+
+        let mut p2 = packet(0x11);
+        p2[4..12].copy_from_slice(&sec);
+        table.process_packet(0, &p2);
+        assert_eq!(*hits.lock().unwrap(), 1);
     }
 }

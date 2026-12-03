@@ -4,7 +4,10 @@ use std::fs;
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicUsize, Ordering};
 
-use ms_config::{CaBalance, CiPlusMode, OptError, parse_args, parse_config_str, usage_text};
+use ms_config::{
+    CaBalance, CiPlusMode, DropEncrypted, Host, OptError, parse_args, parse_args_on,
+    parse_config_str, usage_text,
+};
 
 static NEXT_ID: AtomicUsize = AtomicUsize::new(0);
 
@@ -306,4 +309,68 @@ fn bundled_example_config_file_parses_cleanly() {
         outcome.options.document_root,
         "/usr/local/share/minisatip/html"
     );
+}
+
+#[test]
+fn config_false_overrides_true_and_default_true_options() {
+    let base = TempConf::write(
+        "bool-base",
+        "disable-ssdp = true\n\
+         disable-ssdp = false\n\
+         foreground = true\n\
+         no-all-pids = false\n",
+    );
+    let extra = TempConf::write("bool-extra", "foreground = false\n");
+
+    let outcome = parse_args_on(
+        &argv(&["--config", base.as_str(), "--config", extra.as_str()]),
+        Host {
+            enigma: true,
+            fbc: false,
+        },
+    );
+    let opts = outcome.into_options().expect("layered booleans");
+    assert!(!opts.disable_ssdp);
+    assert_eq!(opts.daemon, 1);
+    assert!(!opts.emulate_pids_all);
+
+    let tokens = parse_config_str("disable-ssdp = true\ndisable-ssdp = false\n", "t.conf")
+        .expect("parse_config_str");
+    assert!(tokens.is_empty());
+}
+
+#[test]
+fn config_toggles_and_ci_plus_do_not_double_apply_or_union_with_cli() {
+    let conf = TempConf::write(
+        "toggles",
+        "ipv6 = true\n\
+         disable-pmt-scan = true\n\
+         drop-encrypted = true\n\
+         syslog = true\n\
+         ci-plus = 8\n\
+         ca-pin = 0:1234\n",
+    );
+
+    let opts = parse_args(&argv(&[
+        "--config",
+        conf.as_str(),
+        "-4",
+        "-9",
+        "-E",
+        "-g",
+        "--ci-plus",
+        "9",
+    ]))
+    .into_options()
+    .expect("toggle overrides");
+
+    assert_eq!(opts.use_ipv4_only, 0);
+    assert_eq!(opts.pmt_scan, 0);
+    assert_eq!(opts.drop_encrypted, DropEncrypted::Send);
+    assert_eq!(opts.slog, 1);
+    assert_eq!(opts.ci_plus_mode, CiPlusMode::Slots(vec![9]));
+    // command_line keeps only original CLI argv, never config-file tokens or secrets.
+    assert!(opts.command_line.contains("--config"));
+    assert!(!opts.command_line.contains("1234"));
+    assert!(!opts.command_line.contains("--ca-pin"));
 }

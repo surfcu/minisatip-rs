@@ -33,7 +33,7 @@ RTP-Info: url=rtsp://127.0.0.1:<RTSP>/stream=2;seq=<SEQ>;rtptime=<RTPTIME>
 Range: npt=0.000-
 == 7 capture u1
 rtp: version=2 pt=33 ssrc=constant seq_gaps=0 bad_payload=0
-ts: period=complete packets=208 sync_errors=0 cc_errors=0 order=d540cc50c2679ce5
+ts: period=complete packets=208 sync_errors=0 cc_errors=0 order=d540cc50c2679ce5 payload=73adbbe8a0d4fa85
 pid 0x0000 packets=32 scrambled=0
 pid 0x0011 packets=16 scrambled=0
 pid 0x0100 packets=32 scrambled=0
@@ -43,7 +43,7 @@ section pid=0x0011 table=0x42 ext=0x0457 v=0 len=43 crc=76c3bb2f count=16
 section pid=0x0100 table=0x02 ext=0x0001 v=0 len=26 crc=47267c13 count=32
 == 8 capture u2
 rtp: version=2 pt=33 ssrc=constant seq_gaps=0 bad_payload=0
-ts: period=complete packets=208 sync_errors=0 cc_errors=0 order=d540cc50c2679ce5
+ts: period=complete packets=208 sync_errors=0 cc_errors=0 order=d540cc50c2679ce5 payload=73adbbe8a0d4fa85
 pid 0x0000 packets=32 scrambled=0
 pid 0x0011 packets=16 scrambled=0
 pid 0x0100 packets=32 scrambled=0

@@ -3244,6 +3244,24 @@ fn oversize_pat_section_is_rejected() {
 }
 
 #[test]
+fn malformed_non_multiple_of_four_pat_does_not_retire_active_pmts() {
+    let mut sched = test_sched(AdapterType::Dvb);
+    sched.post_tune_adapter(0);
+    let pat_filter = sched.filters_for_pid(0, 0)[0];
+    let pat = build_pat(0x1234, 1, &[(100, 0x200)]);
+    sched.process_pat(pat_filter, &pat);
+    let id = sched.pmt_add(0, 100, 0x200);
+    assert!(id >= 0);
+
+    // Malformed PAT with 2-byte trailing payload (not divisible by 4) must be ignored.
+    let mut bad = vec![0x00, 0xB0, 0x0B, 0x12, 0x34, 0xC3, 0x00, 0x00, 0xAA, 0xBB];
+    bad.extend_from_slice(&[0u8; 4]);
+    assert_eq!(sched.process_pat(pat_filter, &bad), 0);
+    assert_eq!(sched.adapter(0).unwrap().pat_ver, 1);
+    assert!(sched.pmt(id).is_some_and(|p| p.state != PmtState::Cached));
+}
+
+#[test]
 fn add_ca_caps_at_u64_mask_width_and_reuses_freed_slots() {
     let mut sched = test_sched(AdapterType::Dvb);
     let log = Rc::new(RefCell::new(CaLog::default()));
@@ -3308,4 +3326,24 @@ fn pmt_table_grows_lazily_and_reuses_freed_slots() {
     let reused = sched.pmt_add(0, 102, 0x102);
     assert_eq!(reused, first);
     assert_eq!(sched.pmt.pmts.len(), 2);
+}
+
+#[test]
+fn remove_adapter_deletes_pmts_and_permanent_filters() {
+    let mut sched = test_sched(AdapterType::Satip);
+    sched.post_tune_adapter(0);
+    let pmt_id = sched.pmt_add(0, 100, 0x200);
+    let pmt_filter = sched.add_filter(0, 0x200, FilterTarget::Pmt(None), FILTER_PERMANENT);
+    assert!(pmt_filter >= 0);
+    assert!(!sched.filters_for_pid(0, 0).is_empty());
+    assert!(!sched.filters_for_pid(0, 17).is_empty());
+
+    assert!(sched.remove_adapter(0).is_some());
+    assert!(
+        sched.pmt(pmt_id).is_none(),
+        "PMT deleted on adapter removal"
+    );
+    assert!(sched.filters_for_pid(0, 0).is_empty());
+    assert!(sched.filters_for_pid(0, 17).is_empty());
+    assert!(sched.filters_for_pid(0, 0x200).is_empty());
 }

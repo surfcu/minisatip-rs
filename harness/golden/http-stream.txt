@@ -6,7 +6,7 @@ Server: minisatip/<VER>
 Content-Type: video/mp2t
 Connection: close
 == 2 capture h
-ts: period=complete packets=208 sync_errors=0 cc_errors=0 order=d540cc50c2679ce5
+ts: period=complete packets=208 sync_errors=0 cc_errors=0 order=d540cc50c2679ce5 payload=73adbbe8a0d4fa85
 pid 0x0000 packets=32 scrambled=0
 pid 0x0011 packets=16 scrambled=0
 pid 0x0100 packets=32 scrambled=0

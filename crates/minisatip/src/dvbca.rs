@@ -2,10 +2,10 @@
 //! are built by `ms_ca::CaDevice` like `dvbca_process_pmt`.
 
 use std::collections::{BTreeMap, BTreeSet};
-use std::sync::Arc;
 use std::sync::mpsc::{self, Receiver, RecvTimeoutError, Sender, TryRecvError};
+use std::sync::{Arc, Condvar, Mutex, PoisonError};
 use std::thread::{self, JoinHandle};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use ms_ca::{CaCaps, CaDriver, CaService, EsStream, Program, ProgramTable, TablesResult};
 use ms_ca_drivers::en50221::device::{
@@ -233,7 +233,12 @@ impl WindowRecorder {
 
 /// Messages to the worker.
 enum Request {
+    #[cfg(test)]
     Init(AdapterInfo),
+    InitSeq {
+        info: AdapterInfo,
+        seq: u64,
+    },
     CloseDev(usize),
     ClaimLoopbackSlot(u32),
     ReleaseLoopbackSlot(u32),
@@ -276,6 +281,8 @@ enum Request {
 pub enum Notice {
     /// `dvbca_init_dev` succeeded: the CA handles this adapter.
     Usable(usize),
+    /// `dvbca_init_dev` failed permanently (`InitResult::NoRetry`), tagged with init sequence.
+    InitFailed(usize, u64),
     /// CA_INFO: the CAM descrambles these CAIDs (`add_caid_mask`).
     Caids(usize, Vec<u16>),
     /// `ca_release_pmts`: these `(PMT id, generation)` must be offered again.
@@ -362,8 +369,20 @@ pub struct Dvbca {
     notices: Receiver<Notice>,
     wake: Option<Arc<CaWake>>,
     thread: Option<JoinHandle<()>>,
+    exited: Arc<(Mutex<bool>, Condvar)>,
     /// Identifies this handle's entry in [`CAM_MENU`].
     serial: usize,
+    latest_init: Mutex<(u64, BTreeMap<usize, u64>)>,
+}
+
+struct ExitSignal(Arc<(Mutex<bool>, Condvar)>);
+
+impl Drop for ExitSignal {
+    fn drop(&mut self) {
+        let (lock, cvar) = &*self.0;
+        *lock.lock().unwrap_or_else(PoisonError::into_inner) = true;
+        cvar.notify_all();
+    }
 }
 
 static SERIAL: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(1);
@@ -411,10 +430,13 @@ impl Dvbca {
         let (tx, notices) = mpsc::channel();
         let wake = CaWake::new().map(Arc::new);
         let worker_wake = wake.clone();
+        let exited = Arc::new((Mutex::new(false), Condvar::new()));
+        let worker_exited = Arc::clone(&exited);
         let thread = thread::Builder::new()
             // ca.cpp:4076 names the CI poller thread `CA_poll`.
             .name("CA_poll".to_owned())
             .spawn(move || {
+                let _signal = ExitSignal(worker_exited);
                 ms_log::set_thread_name("CA_poll");
                 let mut worker = Worker::new(settings, opener, clock, tx);
                 worker.wake = worker_wake;
@@ -428,7 +450,9 @@ impl Dvbca {
             notices,
             wake,
             thread: Some(thread),
+            exited,
             serial,
+            latest_init: Mutex::new((0, BTreeMap::new())),
         })
     }
 
@@ -440,9 +464,34 @@ impl Dvbca {
         ok
     }
 
+    fn next_init_seq(&self, adapter: usize) -> u64 {
+        let mut guard = self
+            .latest_init
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        guard.0 += 1;
+        let seq = guard.0;
+        guard.1.insert(adapter, seq);
+        seq
+    }
+
     /// `dvbca_init_dev` for an opened adapter; the result arrives as a notice.
     pub fn init_dev(&self, info: AdapterInfo) {
-        self.send_req(Request::Init(info));
+        let Ok(aid) = usize::try_from(info.id) else {
+            return;
+        };
+        let seq = self.next_init_seq(aid);
+        self.send_req(Request::InitSeq { info, seq });
+    }
+
+    /// `false` if a newer `init_dev` or `close_dev` superseded `seq`.
+    pub(crate) fn is_current_init(&self, aid: usize, seq: u64) -> bool {
+        self.latest_init
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .1
+            .get(&aid)
+            .is_none_or(|&latest| seq >= latest)
     }
 
     /// Marks `/dev/ci{slot}` as owned by an Enigma2 loopback adapter.
@@ -463,15 +512,23 @@ impl Dvbca {
 
     /// A handle over a scripted notice channel, for the control-thread tests.
     #[cfg(test)]
-    pub(crate) fn from_notices(notices: Receiver<Notice>) -> Self {
-        let (requests, _) = mpsc::channel();
+    fn from_channels(requests: Sender<Request>, notices: Receiver<Notice>) -> Self {
         Self {
             requests,
             notices,
             wake: None,
             thread: None,
+            exited: Arc::new((Mutex::new(true), Condvar::new())),
             serial: 0,
+            latest_init: Mutex::new((0, BTreeMap::new())),
         }
+    }
+
+    /// A handle over a scripted notice channel, for the control-thread tests.
+    #[cfg(test)]
+    pub(crate) fn from_notices(notices: Receiver<Notice>) -> Self {
+        let (requests, _) = mpsc::channel();
+        Self::from_channels(requests, notices)
     }
 
     /// A handle whose scrambled windows can be read back with the recorder.
@@ -479,14 +536,10 @@ impl Dvbca {
     pub(crate) fn recording() -> (Self, WindowRecorder) {
         let (requests, rx) = mpsc::channel();
         let (_, notices) = mpsc::channel();
-        let dvbca = Self {
-            requests,
-            notices,
-            wake: None,
-            thread: None,
-            serial: 0,
-        };
-        (dvbca, WindowRecorder::new(rx))
+        (
+            Self::from_channels(requests, notices),
+            WindowRecorder::new(rx),
+        )
     }
 
     /// Queues `dvbca_process_pmt`; `None` when the worker is gone.
@@ -506,6 +559,7 @@ impl Dvbca {
 
     /// Closes an `INACTIVE` CA slot for `adapter` (`dvbca_close_dev`).
     pub fn close_dev(&self, adapter: usize) {
+        let _ = self.next_init_seq(adapter);
         self.send_req(Request::CloseDev(adapter));
     }
 
@@ -578,7 +632,30 @@ impl Drop for Dvbca {
         });
         self.send_req(Request::Stop);
         if let Some(thread) = self.thread.take() {
-            let _ = thread.join();
+            let (lock, cvar) = &*self.exited;
+            let deadline = Instant::now() + ms_net::dataplane::SHUTDOWN_JOIN_TIMEOUT;
+            let mut done = lock.lock().unwrap_or_else(PoisonError::into_inner);
+            while !*done {
+                let Some(rem) = deadline.checked_duration_since(Instant::now()) else {
+                    break;
+                };
+                let (guard, wait) = cvar
+                    .wait_timeout(done, rem)
+                    .unwrap_or_else(PoisonError::into_inner);
+                done = guard;
+                if wait.timed_out() {
+                    break;
+                }
+            }
+            if *done {
+                drop(done);
+                let _ = thread.join();
+            } else {
+                ms_log::log!(
+                    "CA_poll thread did not exit within {} ms, detaching",
+                    ms_net::dataplane::SHUTDOWN_JOIN_TIMEOUT.as_millis()
+                );
+            }
         }
     }
 }
@@ -869,6 +946,30 @@ impl Worker {
         send_notice(&self.notices, &self.notice_wake, notice);
     }
 
+    fn handle_init(&mut self, info: AdapterInfo, seq: u64) {
+        let Ok(id) = usize::try_from(info.id) else {
+            return;
+        };
+        self.adapters.insert(id, info);
+        // A Retry leaves the slot enabled for the reconnect poller.
+        let result = self.registry.init_dev(&info, self.opener.as_mut());
+        // ca.cpp:3936-3941: live enigma2 tuners without their own CI share
+        // registered live CAs; loopbacks drive their own stack exclusively.
+        let own_ci = self.registry.get(info.id).is_some_and(CiDevice::has_link);
+        let mode = info.ca_mode(self.registry.enigma);
+        if matches!(result, InitResult::NoRetry)
+            && info.kind == ms_ca_drivers::en50221::AdapterKind::Ci
+        {
+            self.emit_notice(Notice::InitFailed(id, seq));
+        } else if matches!(result, InitResult::Ok)
+            && mode == CaMode::Enigma
+            && !own_ci
+            && self.usable.insert(id)
+        {
+            self.emit_notice(Notice::Usable(id));
+        }
+    }
+
     fn run(mut self, requests: &Receiver<Request>) {
         let mut fd_ready = false;
         loop {
@@ -974,25 +1075,9 @@ impl Worker {
                 }
                 self.registry.close_dev(&info);
             }
-            Request::Init(info) => {
-                let Ok(id) = usize::try_from(info.id) else {
-                    return;
-                };
-                self.adapters.insert(id, info);
-                // A Retry leaves the slot enabled for the reconnect poller.
-                let result = self.registry.init_dev(&info, self.opener.as_mut());
-                // ca.cpp:3936-3941: live enigma2 tuners without their own CI share
-                // registered live CAs; loopbacks drive their own stack exclusively.
-                let own_ci = self.registry.get(info.id).is_some_and(CiDevice::has_link);
-                let mode = info.ca_mode(self.registry.enigma);
-                if matches!(result, InitResult::Ok)
-                    && mode == CaMode::Enigma
-                    && !own_ci
-                    && self.usable.insert(id)
-                {
-                    self.emit_notice(Notice::Usable(id));
-                }
-            }
+            #[cfg(test)]
+            Request::Init(info) => self.handle_init(info, 0),
+            Request::InitSeq { info, seq } => self.handle_init(info, seq),
             Request::AddPmt {
                 program,
                 update,
@@ -1157,11 +1242,13 @@ impl Worker {
             self.set_input_ci(ci_slot as usize, adapter as i32);
             self.linked.insert(device, adapter as i32);
         }
-        let (Some(dev), Some(capmt)) = (
-            self.registry.get_mut(device as i32),
-            self.capmt.get_mut(&device),
-        ) else {
+        let Some(dev) = self.registry.get_mut(device as i32) else {
+            self.restore_ci_link(device, adapter as i32, prev_linked);
             return TablesResult::NoRetry;
+        };
+        let Some(capmt) = self.capmt.get_mut(&device) else {
+            self.restore_ci_link(device, adapter as i32, prev_linked);
+            return TablesResult::Retry;
         };
         if dev.state != CaState::Initialized {
             self.restore_ci_link(device, adapter as i32, prev_linked);
@@ -2570,13 +2657,7 @@ mod tests {
     fn report_scrambled_sends_the_window_to_the_worker() {
         let (requests, rx) = mpsc::channel();
         let (_tx, notices) = mpsc::channel();
-        let dvbca = Dvbca {
-            requests,
-            notices,
-            wake: None,
-            thread: None,
-            serial: 0,
-        };
+        let dvbca = Dvbca::from_channels(requests, notices);
         dvbca.report_scrambled(3, 7, 9, 1, 10_000);
         match rx.try_recv() {
             Ok(Request::ScrambledWindow {
@@ -5062,13 +5143,7 @@ mod pending_tests {
     fn manual() -> (Rc<Dvbca>, Receiver<Request>) {
         let (requests, rx) = mpsc::channel();
         let (_tx, notices) = mpsc::channel();
-        let dvbca = Dvbca {
-            requests,
-            notices,
-            wake: None,
-            thread: None,
-            serial: 0,
-        };
+        let dvbca = Dvbca::from_channels(requests, notices);
         (Rc::new(dvbca), rx)
     }
 
@@ -5585,6 +5660,32 @@ mod ciplus_worker_tests {
             )),
             "closing the CA session must release offered PMTs: {released:?}"
         );
+    }
+
+    #[test]
+    fn add_pmt_retries_when_registry_is_present_before_capmt_init() {
+        let cam = Arc::new(Mutex::new(FakeCam::new(
+            CamConfig::default(),
+            Arc::new(ms_fakecam::ManualClock::new(0)),
+        )));
+        let clock = Arc::new(ManualClock::new(0, UNIX));
+        let worker_clock: Arc<dyn Clock> = clock.clone();
+        let (tx, _rx) = mpsc::channel();
+        let mut worker = Worker::new(
+            DvbcaSettings::default(),
+            Box::new(CiOpener {
+                cam,
+                cert_dir: PathBuf::new(),
+            }),
+            worker_clock,
+            tx,
+        );
+        worker.registry.device(0).enabled = true;
+        worker.registry.device(0).state = CaState::Initialized;
+        assert!(!worker.capmt.contains_key(&0));
+
+        let program = program_from_service(&service());
+        assert_eq!(worker.add_pmt(program, false), TablesResult::Retry);
     }
 }
 

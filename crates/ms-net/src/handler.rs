@@ -410,9 +410,25 @@ pub fn handle_rtsp<B: StreamBackend>(
         let info = ctx.backend.get_stream(id).unwrap_or(info);
 
         let mut headers = Vec::new();
+        let mut header_budget = 1999usize;
+        let push_capped = |headers: &mut Vec<String>, budget: &mut usize, line: String| {
+            let need = line.len() + if headers.is_empty() { 0 } else { 2 };
+            if need <= *budget {
+                *budget -= need;
+                headers.push(line);
+            } else if *budget > 2 {
+                let sep = if headers.is_empty() { 0 } else { 2 };
+                let mut end = (*budget - sep).min(line.len());
+                while !line.is_char_boundary(end) {
+                    end -= 1;
+                }
+                *budget = 0;
+                headers.push(line[..end].to_owned());
+            }
+        };
         if transport.is_some_and(|value| !value.is_empty()) {
             if let Some(line) = transport_line(ctx, &info) {
-                headers.push(line);
+                push_capped(&mut headers, &mut header_budget, line);
             }
             if info.stream_type != StreamType::Http && info.stream_type != StreamType::None {
                 let timeout = info
@@ -420,11 +436,16 @@ pub fn handle_rtsp<B: StreamBackend>(
                     .filter(|timeout| *timeout > 20_000)
                     .unwrap_or(ctx.timeout_ms)
                     / 1000;
-                headers.push(format!(
-                    "Session: {:010};timeout={}",
-                    info.session_id, timeout
-                ));
-                headers.push(format!("com.ses.streamID: {}", info.stream_number));
+                push_capped(
+                    &mut headers,
+                    &mut header_budget,
+                    format!("Session: {:010};timeout={}", info.session_id, timeout),
+                );
+                push_capped(
+                    &mut headers,
+                    &mut header_budget,
+                    format!("com.ses.streamID: {}", info.stream_number),
+                );
             }
         }
         if request.is_method("PLAY") {
@@ -436,11 +457,22 @@ pub fn handle_rtsp<B: StreamBackend>(
                 .split(['\r', '\n'])
                 .next()
                 .unwrap_or("");
-            headers.push(format!(
-                "RTP-Info: url={};seq={};rtptime={}",
-                url, info.rtp_seq, ctx.rtptime_seconds
-            ));
-            headers.push("Range: npt=0.000-".to_owned());
+            let prefix = "RTP-Info: url=";
+            let suffix = format!(";seq={};rtptime={}", info.rtp_seq, ctx.rtptime_seconds);
+            let range_line = "Range: npt=0.000-";
+            let sep = if headers.is_empty() { 0 } else { 2 };
+            let reserve = sep + prefix.len() + suffix.len() + 2 + range_line.len();
+            let max_url = header_budget.saturating_sub(reserve);
+            let mut url_end = url.len().min(max_url);
+            while !url.is_char_boundary(url_end) {
+                url_end -= 1;
+            }
+            push_capped(
+                &mut headers,
+                &mut header_budget,
+                format!("{prefix}{}{suffix}", &url[..url_end]),
+            );
+            push_capped(&mut headers, &mut header_budget, range_line.to_owned());
         }
         if headers.is_empty() && info.stream_type == StreamType::Http {
             headers.push("Content-Type: video/mp2t".to_owned());

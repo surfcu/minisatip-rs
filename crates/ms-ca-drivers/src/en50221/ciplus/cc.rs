@@ -4,13 +4,14 @@ use std::fmt;
 use std::path::Path;
 
 use openssl::pkey::{PKey, Private};
+use openssl::x509::X509;
 
 use super::authdata::{Record, get_authdata, write_authdata};
 use super::certs::{CertCtx, cert_der, hostid_from_cert, private_key_from_pem};
 use super::crypto::{
-    DH_G, DH_P, OsRng, Rng, add_padding, dh_mod_exp, dhph_signature, generate_sak_sek,
-    key_from_precursor, sac_check_auth, sac_crypt, sac_gen_auth, sha256, try_dh_gen_exp,
-    uri_confirm,
+    DH_G, DH_P, OsRng, Rng, add_padding, dh_mod_exp, dh_valid_public_key, dhph_signature,
+    generate_sak_sek, key_from_precursor, sac_check_auth, sac_crypt, sac_gen_auth, sha256,
+    try_dh_gen_exp, uri_confirm, verify_dhpm_signature,
 };
 use super::elements::Elements;
 use super::ffi::wipe;
@@ -30,6 +31,7 @@ pub struct CcState {
     akh_index: u32,
     dh_exp: [u8; 256],
     cert_ctx: Option<CertCtx>,
+    cam_device_cert: Option<X509>,
     rsa_device_key: Option<PKey<Private>>,
     cert_dir: String,
     cache_dir: String,
@@ -117,6 +119,7 @@ impl CcState {
             akh_index: 0,
             dh_exp: [0; 256],
             cert_ctx: None,
+            cam_device_cert: None,
             rsa_device_key: None,
             cert_dir,
             cache_dir,
@@ -230,6 +233,7 @@ impl CcState {
         wipe(&mut self.dh_exp);
         self.akh_index = 0;
         self.cert_ctx = None;
+        self.cam_device_cert = None;
         self.rsa_device_key = None;
     }
 
@@ -249,6 +253,7 @@ impl CcState {
 
     /// `check_ci_certificates`: verifies the CAM chain and stores its id.
     fn check_ci_certificates(&mut self) -> i32 {
+        self.cam_device_cert = None;
         if !self.elements.valid(8) {
             ms_log::log!("CICAM brand cert invalid");
             return -1;
@@ -275,6 +280,7 @@ impl CcState {
             ms_log::log!("can not set cicam_id in elements");
             return -1;
         }
+        self.cam_device_cert = Some(device);
         0
     }
 
@@ -292,28 +298,50 @@ impl CcState {
     /// `check_dh_challenge`: derives DHSK and AKH and caches them.
     fn check_dh_challenge(&mut self) -> i32 {
         ms_log::log!("checking ...");
-        if !self.elements.valid(19) {
+        let Some(nonce) = self
+            .elements
+            .get(19)
+            .and_then(|d| <[u8; 32]>::try_from(d).ok())
+        else {
             ms_log::log!("auth nonce invalid");
             return 0;
-        }
+        };
+        let Some(dhph) = self
+            .elements
+            .get(13)
+            .and_then(|d| <[u8; 256]>::try_from(d).ok())
+        else {
+            ms_log::log!("dhph invalid");
+            return 0;
+        };
         if !self.elements.valid(6) {
             ms_log::log!("cicam id invalid");
             return 0;
         }
-        if !self.elements.valid(14) {
-            ms_log::log!("dphm invalid");
-            return 0;
-        }
-        if !self.elements.valid(18) {
-            ms_log::log!("signature B invalid");
-            return 0;
-        }
-        let dhpm: [u8; 256] = self
+        let Some(dhpm) = self
             .elements
             .get(14)
-            .unwrap_or(&[])
-            .try_into()
-            .unwrap_or([0; 256]);
+            .and_then(|d| <[u8; 256]>::try_from(d).ok())
+        else {
+            ms_log::log!("dphm invalid");
+            return 0;
+        };
+        if !dh_valid_public_key(&dhpm, &DH_P) {
+            ms_log::log!("dhpm out of range");
+            return 0;
+        }
+        let Some(sig_b) = self.elements.get(18) else {
+            ms_log::log!("signature B invalid");
+            return 0;
+        };
+        let Some(cam_cert) = self.cam_device_cert.as_ref() else {
+            ms_log::log!("signature B missing CAM cert");
+            return 0;
+        };
+        if !verify_dhpm_signature(cam_cert, &nonce, &dhph, &dhpm, sig_b) {
+            ms_log::log!("signature B verification failed");
+            return 0;
+        }
         let Some(mut dhsk) = dh_mod_exp(&dhpm, &self.dh_exp, &DH_P, 256) else {
             return 0;
         };
@@ -417,6 +445,7 @@ impl CcState {
             return -1;
         }
 
+        self.cam_device_cert = None;
         self.elements.invalidate(6);
         self.elements.invalidate(14);
         self.elements.invalidate(18);

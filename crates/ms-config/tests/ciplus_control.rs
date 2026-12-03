@@ -51,13 +51,16 @@ fn ci_plus_off_auto_and_slots_parse_cleanly() {
 }
 
 #[test]
-fn invalid_ci_plus_values_do_not_corrupt_mode() {
+fn invalid_ci_plus_values_fail_closed_with_error() {
     for bad in ["", "garbage", "9-8", "150", "-1", "8,bogus"] {
-        let opts = parse_args(&args(&["--ci-plus", bad])).options;
-        assert_eq!(
-            opts.ci_plus_mode,
-            CiPlusMode::Auto,
-            "invalid value {bad:?} must leave default mode"
+        let outcome = parse_args(&args(&["--ci-plus", bad]));
+        assert!(
+            matches!(
+                outcome.error,
+                Some(ms_config::OptError::InvalidValue { ref option, .. }) if option == "--ci-plus"
+            ),
+            "invalid value {bad:?} must return InvalidValue, got {:?}",
+            outcome.error
         );
     }
 }

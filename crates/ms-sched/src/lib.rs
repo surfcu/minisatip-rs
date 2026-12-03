@@ -517,16 +517,36 @@ impl Scheduler {
 
     /// Removes the adapter at `aid` (`disable_satip_server`: `a[i]->type = 0`).
     pub fn remove_adapter(&mut self, aid: usize) -> Option<Adapter> {
-        if aid < MAX_ADAPTERS {
-            self.close_ca_for_adapter(aid);
-            let removed = self.adapters[aid].take().map(|adapter| *adapter);
-            if removed.is_some() {
-                self.bump_sync_version();
-            }
-            removed
-        } else {
-            None
+        if aid >= MAX_ADAPTERS {
+            return None;
         }
+        let aid_i32 = aid as i32;
+        let pmts: Vec<i32> = self
+            .pmt
+            .pmts
+            .iter()
+            .filter(|pmt| pmt.allocated && pmt.adapter == aid_i32)
+            .map(|pmt| pmt.id as i32)
+            .collect();
+        for id in pmts {
+            self.pmt_del(id);
+        }
+        self.close_ca_for_adapter(aid);
+        let filters: Vec<i32> = self
+            .pmt
+            .filters
+            .iter()
+            .filter(|filter| filter.enabled && filter.adapter == aid_i32)
+            .map(|filter| filter.id as i32)
+            .collect();
+        for id in filters {
+            self.del_filter(id);
+        }
+        let removed = self.adapters[aid].take().map(|adapter| *adapter);
+        if removed.is_some() {
+            self.bump_sync_version();
+        }
+        removed
     }
 
     /// Adapter at `aid`, initialized or not.
@@ -1115,26 +1135,11 @@ impl Scheduler {
         let Some(adapter) = self.adapters[index].as_mut() else {
             return Err(SetParamsError::MissingAdapter);
         };
-        // copy_dvb_parameters (dvb.cpp:393-471): the start line shows the
-        // destination before the copy, the end line the merged result.
+        // copy_dvb_parameters (dvb.cpp:393-471): normalize switch position and S/S2 mtype.
         log_copy_start(&adapter.params);
         adapter.params = tp.clone();
-        // The C++ copy forces switch position 1 and the DVB-S/S2 modulation
-        // defaults on the destination; from_params applies them later.
-        let mut logged = adapter.params.clone();
-        if logged.src_value() < 1 {
-            logged.src = 1;
-            logged.src_specified = true;
-        }
-        if logged.msys == DeliverySystem::DvbS2 && !logged.mtype_specified {
-            logged.mtype = 9;
-            logged.mtype_specified = true;
-        }
-        if logged.msys == DeliverySystem::DvbS && !logged.mtype_specified {
-            logged.mtype = 0;
-            logged.mtype_specified = true;
-        }
-        log_copy_end(&logged);
+        adapter.params.normalize_dvb_parameters();
+        log_copy_end(&adapter.params);
         let need_mapping = adapter.params.fe.unwrap_or(0) < 1;
         let (src, msys) = (adapter.params.src, adapter.params.msys);
         if need_mapping {
@@ -2856,7 +2861,9 @@ mod tests {
         assert_eq!(outcome.result, Ok(()));
         assert_eq!(outcome.close_streams, vec![2]);
         assert_eq!(tunes.borrow().len(), 1);
-        assert_eq!(tunes.borrow()[0], tp);
+        let mut expected_tp = tp.clone();
+        expected_tp.normalize_dvb_parameters();
+        assert_eq!(tunes.borrow()[0], expected_tp);
         assert_eq!(scheduler.adapter(0).unwrap().sid_cnt, 1);
 
         let expected = BTreeSet::from([0, 1, 16, 18, 100, 200]);

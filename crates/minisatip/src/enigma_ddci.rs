@@ -276,6 +276,7 @@ impl<D: LoopbackDemuxOps> Tuner for EnigmaDdciReader<D> {
 
     fn set_pids(&mut self, pids: &PidSet) -> Result<(), TunerError> {
         let wanted: BTreeSet<u16> = pids.iter().filter(|&p| p < 8192).collect();
+        let mut first_err: Option<io::Error> = None;
         let to_remove: Vec<u16> = self.active_pids.difference(&wanted).copied().collect();
         for pid in to_remove {
             let res = if self.active_pids.len() <= 1 {
@@ -289,6 +290,9 @@ impl<D: LoopbackDemuxOps> Tuner for EnigmaDdciReader<D> {
                 pid,
                 if res.is_ok() { 0 } else { -1 }
             );
+            if let Err(err) = res {
+                first_err.get_or_insert(err);
+            }
             self.active_pids.remove(&pid);
         }
         let to_add: Vec<u16> = wanted.difference(&self.active_pids).copied().collect();
@@ -306,11 +310,16 @@ impl<D: LoopbackDemuxOps> Tuner for EnigmaDdciReader<D> {
                 pid,
                 if res.is_ok() { 0 } else { -1 }
             );
-            if res.is_ok() {
+            if let Err(err) = res {
+                first_err.get_or_insert(err);
+            } else {
                 self.active_pids.insert(pid);
             }
         }
-        Ok(())
+        match first_err {
+            Some(err) => Err(TunerError::Io(err)),
+            None => Ok(()),
+        }
     }
 
     fn status(&self) -> SignalStatus {
@@ -363,25 +372,56 @@ pub(crate) mod linux {
     }
 
     /// Pushes whole 188-byte TS packets into `buf`, carrying any partial tail in `partial`.
-    pub(super) fn push_aligned_stream(
+    pub(crate) fn push_aligned_stream(
         partial: &mut Vec<u8>,
         incoming: &[u8],
         buf: &mut TsBuf,
     ) -> usize {
-        if partial.is_empty() {
-            let used = buf.push_data(incoming);
-            let rem = &incoming[used..];
-            if !rem.is_empty() {
-                partial.extend_from_slice(rem);
+        if !partial.is_empty() {
+            partial.extend_from_slice(incoming);
+            resync_ts_prefix(partial);
+            let used = buf.push_data(partial);
+            if used > 0 {
+                partial.drain(..used);
             }
             return used;
         }
-        partial.extend_from_slice(incoming);
-        let used = buf.push_data(partial);
-        if used > 0 {
-            partial.drain(..used);
+        let synced = sync_ts_slice(incoming);
+        let used = buf.push_data(synced);
+        let rem = &synced[used..];
+        if !rem.is_empty() {
+            partial.extend_from_slice(rem);
         }
         used
+    }
+
+    fn ts_sync_offset(bytes: &[u8]) -> Option<usize> {
+        bytes
+            .windows(189)
+            .position(|w| w[0] == 0x47 && w[188] == 0x47)
+            .or_else(|| bytes.iter().position(|&b| b == 0x47))
+    }
+
+    fn sync_ts_slice(bytes: &[u8]) -> &[u8] {
+        if bytes.is_empty() || bytes[0] == 0x47 {
+            return bytes;
+        }
+        match ts_sync_offset(bytes) {
+            Some(pos) => &bytes[pos..],
+            None => &[],
+        }
+    }
+
+    fn resync_ts_prefix(partial: &mut Vec<u8>) {
+        if partial.is_empty() || partial[0] == 0x47 {
+            return;
+        }
+        match ts_sync_offset(partial) {
+            Some(pos) => {
+                partial.drain(..pos);
+            }
+            None => partial.clear(),
+        }
     }
 
     /// Real Linux shared-demux handle (`/dev/dvb/adapterN/demuxM`).
@@ -1370,5 +1410,86 @@ mod tests {
         expected.extend_from_slice(&p2);
         expected.extend_from_slice(&p3);
         assert_eq!(buf.as_bytes(), &expected[..]);
+    }
+
+    #[test]
+    fn loopback_reader_set_pids_propagates_ioctl_errors_without_updating_active_pids() {
+        struct FailDemux;
+        impl LoopbackDemuxOps for FailDemux {
+            fn set_pes_filter_tap(&mut self, _pid: u16) -> io::Result<()> {
+                Err(io::Error::from_raw_os_error(libc::EIO))
+            }
+            fn add_pid(&mut self, _pid: u16) -> io::Result<()> {
+                Err(io::Error::from_raw_os_error(libc::EIO))
+            }
+            fn remove_pid(&mut self, _pid: u16) -> io::Result<()> {
+                Err(io::Error::from_raw_os_error(libc::EIO))
+            }
+            fn stop(&mut self) -> io::Result<()> {
+                Err(io::Error::from_raw_os_error(libc::EIO))
+            }
+            fn drain_ready(&mut self, _max_bytes: usize) -> usize {
+                0
+            }
+            fn read_ts(&mut self, _buf: &mut TsBuf) -> Result<usize, TunerError> {
+                Ok(0)
+            }
+            fn wait_readable(&mut self, _timeout: Duration) -> WaitReadable {
+                WaitReadable::TimedOut
+            }
+        }
+
+        let hub = DdciHub::new();
+        let mut reader = EnigmaDdciReader::new(FailDemux, hub, 10);
+        let pids = PidSet::from_pids([100]);
+        assert!(matches!(reader.set_pids(&pids), Err(TunerError::Io(_))));
+        assert!(reader.active_pids.is_empty());
+
+        reader.active_pids.insert(100);
+        assert!(matches!(
+            reader.set_pids(&PidSet::new()),
+            Err(TunerError::Io(_))
+        ));
+        assert!(!reader.active_pids.contains(&100));
+
+        struct PartialFailDemux {
+            added: Vec<u16>,
+        }
+        impl LoopbackDemuxOps for PartialFailDemux {
+            fn set_pes_filter_tap(&mut self, pid: u16) -> io::Result<()> {
+                self.added.push(pid);
+                Ok(())
+            }
+            fn add_pid(&mut self, pid: u16) -> io::Result<()> {
+                self.added.push(pid);
+                Ok(())
+            }
+            fn remove_pid(&mut self, _pid: u16) -> io::Result<()> {
+                Err(io::Error::from_raw_os_error(libc::EIO))
+            }
+            fn stop(&mut self) -> io::Result<()> {
+                Err(io::Error::from_raw_os_error(libc::EIO))
+            }
+            fn drain_ready(&mut self, _max_bytes: usize) -> usize {
+                0
+            }
+            fn read_ts(&mut self, _buf: &mut TsBuf) -> Result<usize, TunerError> {
+                Ok(0)
+            }
+            fn wait_readable(&mut self, _timeout: Duration) -> WaitReadable {
+                WaitReadable::TimedOut
+            }
+        }
+
+        let hub = DdciHub::new();
+        let mut reader = EnigmaDdciReader::new(PartialFailDemux { added: Vec::new() }, hub, 11);
+        reader.active_pids.insert(100);
+        assert!(matches!(
+            reader.set_pids(&PidSet::from_pids([200])),
+            Err(TunerError::Io(_))
+        ));
+        assert_eq!(reader.dev.added, vec![200]);
+        assert!(reader.active_pids.contains(&200));
+        assert!(!reader.active_pids.contains(&100));
     }
 }

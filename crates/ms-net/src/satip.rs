@@ -42,6 +42,7 @@ fn apply_satip_url(url: &str, params: &mut TuneParams) -> ParseReport {
     };
     if query.contains("freq=") {
         params.pids.clear();
+        params.x_pmt = None;
         report.reset_pids = true;
     }
     ms_log::log!("detect_dvb_parameters (S)-> {}", query);
@@ -54,7 +55,12 @@ fn apply_satip_url(url: &str, params: &mut TuneParams) -> ParseReport {
                     params.msys = msys;
                 }
             }
-            "freq" => params.freq = parse_float(value, 1_000.0),
+            "freq" => {
+                let freq = parse_float(value, 1_000.0);
+                if freq != 0 {
+                    params.freq = freq;
+                }
+            }
             "pol" => {
                 if let Some(pol) = parse_polarization(value) {
                     params.pol = pol;
@@ -68,13 +74,15 @@ fn apply_satip_url(url: &str, params: &mut TuneParams) -> ParseReport {
                 } else {
                     0
                 };
+                params.sr_specified = true;
             }
             "fe" => params.fe = Some(parse_int_prefix(value, 0)),
             "src" => {
                 let src = parse_int_prefix(value, 0);
-                params.src = src;
-                // `src=0` is unset, like `tp->diseqc = d ? optional(d) : nullopt`.
-                params.src_specified = src != 0;
+                if src != 0 {
+                    params.src = src;
+                    params.src_specified = true;
+                }
             }
             "ro" => {
                 if let Some(ro) = rolloff(value) {
@@ -197,6 +205,7 @@ fn reset_tuning(params: &mut TuneParams) {
     params.pol_specified = false;
     params.msys = DeliverySystem::Undefined;
     params.sr = 0;
+    params.sr_specified = false;
     params.src = 0;
     params.src_specified = false;
     params.fec = 0;

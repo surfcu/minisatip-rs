@@ -6,9 +6,10 @@
 use openssl::bn::{BigNum, BigNumContext};
 use openssl::hash::{Hasher, MessageDigest};
 use openssl::nid::Nid;
+use openssl::pkey::PKey;
 use openssl::rand::rand_bytes;
 use openssl::rsa::Padding;
-use openssl::sign::{RsaPssSaltlen, Verifier};
+use openssl::sign::{RsaPssSaltlen, Signer, Verifier};
 use openssl::stack::Stack;
 use openssl::symm::{Cipher, Crypter, Mode};
 use openssl::x509::store::X509StoreBuilder;
@@ -393,11 +394,22 @@ impl CcRuntime {
         self.dhsk = Some(dhsk);
         self.akh = Some(akh);
 
-        let mut signature_b = [0u8; 256];
-        if rand_fill(&mut signature_b).is_none() {
-            self.stage = Stage::Done;
-            return Vec::new();
-        }
+        let signature_b = if self.cfg.device_key_pem.is_empty() {
+            let mut sig = [0u8; 256];
+            if rand_fill(&mut sig).is_none() {
+                self.stage = Stage::Done;
+                return Vec::new();
+            }
+            sig
+        } else {
+            let Some(sig) =
+                sign_dhpm_signature(&self.cfg.device_key_pem, &self.nonce, &dhph, &dhpm)
+            else {
+                self.stage = Stage::Done;
+                return Vec::new();
+            };
+            sig
+        };
         let mut sent: Vec<(u8, Vec<u8>)> = Vec::new();
         for &id in &self.cfg.element_order {
             let data = match id {
@@ -688,21 +700,42 @@ fn mod_exp(base: &[u8], exp: &[u8]) -> Option<[u8; 256]> {
     Some(out)
 }
 
-/// `dh_dhph_signature` message layout (ca.cpp:468-494).
-fn signature_message(nonce: &[u8; 32], dhph: &[u8; 256]) -> [u8; 0x12e] {
-    let mut msg = [0u8; 0x12e];
-    msg[0x02] = 0x08;
-    msg[0x03] = 0x01;
-    msg[0x04] = 0x01;
-    msg[0x06] = 0x08;
-    msg[0x07] = 0x02;
-    msg[0x08] = 0x02;
-    msg[0x09] = 0x01;
-    msg[0x0b..0x2b].copy_from_slice(nonce);
-    msg[0x2b] = 0x04;
-    msg[0x2c] = 0x08;
-    msg[0x2e..].copy_from_slice(dhph);
+/// Signature input layout (`message_A` / `message_B`, ca.cpp:468-494).
+fn dh_signature_message(
+    msg_label: u8,
+    nonce: &[u8; 32],
+    dhph: &[u8; 256],
+    dhpm: Option<&[u8; 256]>,
+) -> Vec<u8> {
+    let extra = if dhpm.is_some() { 259 } else { 0 };
+    let mut msg = Vec::with_capacity(0x12e + extra);
+    msg.extend_from_slice(&[0x00, 0x00, 0x08, 0x01]);
+    msg.extend_from_slice(&[0x01, 0x00, 0x08, msg_label]);
+    msg.extend_from_slice(&[0x02, 0x01, 0x00]);
+    msg.extend_from_slice(nonce);
+    msg.extend_from_slice(&[0x04, 0x08, 0x00]);
+    msg.extend_from_slice(dhph);
+    if let Some(dhpm) = dhpm {
+        msg.extend_from_slice(&[0x05, 0x08, 0x00]);
+        msg.extend_from_slice(dhpm);
+    }
     msg
+}
+
+fn sign_dhpm_signature(
+    key_pem: &[u8],
+    nonce: &[u8; 32],
+    dhph: &[u8; 256],
+    dhpm: &[u8; 256],
+) -> Option<[u8; 256]> {
+    let key = PKey::private_key_from_pem(key_pem).ok()?;
+    let mut signer = Signer::new(MessageDigest::sha1(), &key).ok()?;
+    signer.set_rsa_padding(Padding::PKCS1_PSS).ok()?;
+    signer.set_rsa_pss_saltlen(RsaPssSaltlen::custom(20)).ok()?;
+    signer.set_rsa_mgf1_md(MessageDigest::sha1()).ok()?;
+    let message = dh_signature_message(0x03, nonce, dhph, Some(dhpm));
+    signer.update(&message).ok()?;
+    signer.sign_to_vec().ok()?.try_into().ok()
 }
 
 fn verify_signature(cert: &X509, nonce: &[u8; 32], dhph: &[u8; 256], signature: &[u8]) -> bool {
@@ -712,7 +745,7 @@ fn verify_signature(cert: &X509, nonce: &[u8; 32], dhph: &[u8; 256], signature: 
     let Ok(mut verifier) = Verifier::new(MessageDigest::sha1(), &key) else {
         return false;
     };
-    let message = signature_message(nonce, dhph);
+    let message = dh_signature_message(0x02, nonce, dhph, None);
     verifier.set_rsa_padding(Padding::PKCS1_PSS).is_ok()
         && verifier
             .set_rsa_pss_saltlen(RsaPssSaltlen::custom(20))

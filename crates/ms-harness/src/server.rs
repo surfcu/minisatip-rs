@@ -45,6 +45,7 @@ pub struct Server {
     pub http_port: u16,
     pub start_rtp: u16,
     pub log: PathBuf,
+    _tcp_lease: TcpPairLease,
     _rtp_lease: PortLease,
 }
 
@@ -71,7 +72,8 @@ impl Server {
         let cache = launch.workdir.join(format!("{}-cache", binary.label));
         let _ = fs::remove_dir_all(&cache);
         fs::create_dir_all(&cache)?;
-        let (rtsp_port, http_port) = free_tcp_pair()?;
+        let tcp_lease = free_tcp_pair()?;
+        let (rtsp_port, http_port) = (tcp_lease.0, tcp_lease.1);
         // TCP and UDP numbers can coincide; keep them apart so placeholders are unique.
         let mut taken = vec![rtsp_port, http_port];
         taken.extend_from_slice(launch.reserved);
@@ -151,6 +153,7 @@ impl Server {
             rtsp_port,
             http_port,
             start_rtp,
+            _tcp_lease: tcp_lease,
             _rtp_lease: rtp_lease,
             log,
         })
@@ -183,10 +186,38 @@ fn stop(child: &mut Child) {
     let _ = child.wait();
 }
 
-fn free_tcp_pair() -> io::Result<(u16, u16)> {
-    let first = TcpListener::bind(("127.0.0.1", 0))?;
-    let second = TcpListener::bind(("127.0.0.1", 0))?;
-    Ok((first.local_addr()?.port(), second.local_addr()?.port()))
+static LEASED_TCP: Mutex<BTreeSet<u16>> = Mutex::new(BTreeSet::new());
+
+struct TcpPairLease(u16, u16);
+
+impl Drop for TcpPairLease {
+    fn drop(&mut self) {
+        let mut leased = LEASED_TCP.lock().unwrap_or_else(PoisonError::into_inner);
+        leased.remove(&self.0);
+        leased.remove(&self.1);
+    }
+}
+
+fn free_tcp_pair() -> io::Result<TcpPairLease> {
+    for _ in 0..200 {
+        let first = TcpListener::bind(("127.0.0.1", 0))?;
+        let second = TcpListener::bind(("127.0.0.1", 0))?;
+        let p1 = first.local_addr()?.port();
+        let p2 = second.local_addr()?.port();
+        if p1 == p2 {
+            continue;
+        }
+        let mut leased = LEASED_TCP.lock().unwrap_or_else(PoisonError::into_inner);
+        if !leased.contains(&p1) && !leased.contains(&p2) {
+            leased.insert(p1);
+            leased.insert(p2);
+            return Ok(TcpPairLease(p1, p2));
+        }
+    }
+    Err(io::Error::new(
+        io::ErrorKind::AddrNotAvailable,
+        "no free TCP port pair",
+    ))
 }
 
 /// UDP ports leased to a server RTP range or a client pair in this process.
@@ -301,13 +332,26 @@ mod tests {
 
     #[test]
     fn free_udp_range_skips_avoided_ports() {
-        let (rtsp, http) = free_tcp_pair().unwrap();
+        let tcp = free_tcp_pair().unwrap();
+        let (rtsp, http) = (tcp.0, tcp.1);
         for _ in 0..20 {
             let base = free_udp_range(RTP_RANGE, &[rtsp, http]).unwrap().base();
             assert!(
                 !overlaps(base, RTP_RANGE, &[rtsp, http]),
                 "{base} {rtsp} {http}"
             );
+        }
+    }
+
+    #[test]
+    fn leased_tcp_ports_are_not_handed_out_again() {
+        let held = free_tcp_pair().unwrap();
+        for _ in 0..30 {
+            let other = free_tcp_pair().unwrap();
+            assert_ne!(other.0, held.0);
+            assert_ne!(other.0, held.1);
+            assert_ne!(other.1, held.0);
+            assert_ne!(other.1, held.1);
         }
     }
 }

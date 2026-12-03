@@ -884,3 +884,24 @@ fn mmi_recovery_waits_for_a_first_key() {
     assert!(dev.service());
     assert!(!dev.take_close_request());
 }
+
+#[test]
+fn invalid_signature_b_is_rejected_without_deriving_akh() {
+    let mut rig = setup([14, 16, 18, 8], CIPLUS_CC, true, |ciplus| {
+        ciplus.device_key_pem.clear();
+    });
+    let events = drain_events(&mut rig.dev);
+    let status = rig.cam.lock().unwrap().ciplus_status().expect("CI+ CAM");
+    assert!(
+        !status.akh_match && !status.key_ok,
+        "random Signature_B must not complete DH handshake"
+    );
+    assert!(
+        cckeys(&events).is_empty(),
+        "no key after invalid Signature_B"
+    );
+    assert!(
+        !authdata_path(&rig).exists(),
+        "invalid Signature_B must not write authdata"
+    );
+}
